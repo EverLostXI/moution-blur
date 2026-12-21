@@ -1,0 +1,57 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y libx11-dev libxfixes-dev libxi-dev
+      - run: ./build && ./render --test && python3 -m py_compile MouseBlur
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: windows\build.cmd
+        shell: cmd
+      - name: Check blur, cursor conversion, layered window and watchdog
+        shell: pwsh
+        run: |
+          $p = Start-Process .\MouseBlur.exe -ArgumentList '--test' -PassThru
+          if (!$p.WaitForExit(15000)) { $p.Kill(); throw "Test timeout" }
+          if ($p.ExitCode -ne 0) { throw "Test failed with code $($p.ExitCode)" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MouseBlur-Windows-x64
+          path: MouseBlur.exe
+          if-no-files-found: error
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: MouseBlur-Windows-x64
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git archive --format=tar.gz --prefix=MouseBlur/ -o MouseBlur-Linux-X11.tar.gz HEAD MouseBlur blur.h render.c build launcher README.md
+          sha256sum MouseBlur.exe MouseBlur-Linux-X11.tar.gz > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "MouseBlur $GITHUB_REF_NAME" --notes-file RELEASE.md MouseBlur.exe MouseBlur-Linux-X11.tar.gz SHA256SUMS.txt
+          gh release view "$GITHUB_REF_NAME" --json url,assets

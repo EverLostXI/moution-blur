@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+cc -std=c11 -O3 -Wall -Wextra render.c -o render.new -lX11 -lXfixes -lXi -lm
+./render.new --test
+mv render.new render

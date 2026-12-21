@@ -1,0 +1,152 @@
+#!/usr/bin/python3
+import gi
+gi.require_version('Gtk', '3.0')
+gi.require_version('XApp', '1.0')
+from gi.repository import Gtk, Gio, GLib, XApp
+from pathlib import Path
+import signal, subprocess, time, sys
+
+ROOT = Path(__file__).resolve().parent
+
+class Blur(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id='io.github.EverLostXI.MouseBlur',
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.proc = None
+        self.angle = 180
+        self.win = None
+
+    def do_command_line(self, command):
+        args = command.get_arguments()[1:]
+        op = args[0] if args else 'open'
+        if op == '--quit':
+            self.quit()
+            return 0
+        if op not in ('open', '--on', '--off', '--toggle', '--status'):
+            return 2
+        if op == '--status':
+            command.print_literal('on\n' if self.proc else 'off\n')
+            return 0
+        if not self.win:
+            if op == '--off':
+                return 0
+            self.build()
+            self.win.show_all()
+            self.switch.set_active(True)
+        elif op == 'open':
+            self.win.present()
+        else:
+            self.switch.set_active(not self.switch.get_active() if op=='--toggle' else op=='--on')
+        return 0
+
+    def build(self):
+        self.win = Gtk.ApplicationWindow(application=self, title='MouseBlur')
+        self.win.set_icon_name('input-mouse')
+        self.win.set_resizable(False)
+        self.win.set_border_width(22)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        self.win.add(box)
+        head = Gtk.Box(spacing=32)
+        title = Gtk.Label()
+        title.set_markup('<b><big>光标动态模糊</big></b>')
+        head.pack_start(title, False, False, 0)
+        self.switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        head.pack_end(self.switch, False, False, 0)
+        box.add(head)
+        self.status = Gtk.Label(xalign=0)
+        box.add(self.status)
+        box.add(Gtk.Separator())
+        self.value = Gtk.Label(xalign=0)
+        box.add(self.value)
+        slide = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL,45,360,15)
+        slide.set_size_request(340,-1)
+        slide.set_draw_value(False)
+        slide.set_value(180)
+        for v,label in [(45,'清晰'),(180,'电影'),(360,'柔和')]:
+            slide.add_mark(v,Gtk.PositionType.BOTTOM,label)
+        slide.connect('value-changed',self.adjust)
+        self.pending = 0
+        self.adjust(slide)
+        box.add(slide)
+        box.add(Gtk.Separator())
+        box.add(Gtk.Label(label='最小化后继续运行，关闭窗口恢复系统光标。',xalign=0))
+        self.menu = Gtk.Menu()
+        self.toggle_item = Gtk.MenuItem(label='暂停效果')
+        self.toggle_item.connect('activate',lambda *_:self.switch.set_active(not self.switch.get_active()))
+        self.menu.append(self.toggle_item)
+        for label, action in [('显示控制窗口', self.win.present),('退出并恢复光标',self.quit)]:
+            item = Gtk.MenuItem(label=label)
+            item.connect('activate',lambda *_,fn=action:fn())
+            self.menu.append(item)
+        self.menu.show_all()
+        self.icon = XApp.StatusIcon.new()
+        self.icon.set_icon_name('input-mouse-symbolic')
+        self.icon.set_primary_menu(self.menu)
+        self.icon.set_secondary_menu(self.menu)
+        self.icon.set_visible(True)
+        self.switch.connect('notify::active', self.change)
+        GLib.timeout_add(250,self.check)
+
+    def adjust(self,slide):
+        self.angle = int(slide.get_value())
+        self.value.set_text(f'快门角度   {self.angle}°      曝光   {self.angle/360*1000/60.05:.1f} ms')
+        if self.pending:
+            GLib.source_remove(self.pending)
+        self.pending = GLib.timeout_add(240,self.apply_angle)
+
+    def apply_angle(self):
+        self.pending = 0
+        if self.proc and self.angle != self.current:
+            self.change()
+        return False
+
+    def stop(self):
+        p,self.proc = self.proc,None
+        if p:
+            p.terminate()
+            try:
+                p.wait(timeout=0.35)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            p.stdout.close()
+
+    def change(self,*_):
+        self.stop()
+        enabled = self.switch.get_active()
+        self.toggle_item.set_label('暂停效果' if enabled else '启用效果')
+        self.status.set_text('正在启动…' if enabled else '已关闭 · 使用系统光标')
+        self.icon.set_tooltip_text('MouseBlur · '+('已开启' if enabled else '已关闭'))
+        if enabled:
+            self.current = self.angle
+            try:
+                self.proc = subprocess.Popen([ROOT/'render',str(self.angle)], stdout=subprocess.PIPE)
+                import os
+                os.set_blocking(self.proc.stdout.fileno(),False)
+                self.last = time.monotonic()
+            except OSError:
+                self.fail()
+
+    def fail(self):
+        self.switch.set_active(False)
+        self.status.set_text('效果已停止 · 请检查 X11 合成和绘制程序')
+
+    def check(self):
+        if self.proc:
+            if self.proc.stdout.read():
+                self.last = time.monotonic()
+                self.status.set_text('已开启 · 使用实时光标')
+            if self.proc.poll() is not None or time.monotonic()-self.last>2:
+                self.fail()
+        return True
+
+    def do_shutdown(self):
+        self.stop()
+        if self.win:
+            self.icon.set_visible(False)
+        Gtk.Application.do_shutdown(self)
+
+app = Blur()
+for sig in (signal.SIGTERM,signal.SIGINT):
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT,sig,lambda: app.quit() or False)
+sys.exit(app.run(sys.argv))

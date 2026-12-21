@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+cat > MouseBlur.desktop <<END
+[Desktop Entry]
+Type=Application
+Name=MouseBlur
+Icon=input-mouse
+Exec="$PWD/MouseBlur"
+Terminal=false
+Categories=Utility;
+END
+chmod +x MouseBlur.desktop

@@ -1,0 +1,9 @@
+/render
+/render.new
+/previous/
+/MouseBlur.desktop
+*.exe
+*.obj
+*.pdb
+*.zip
+__pycache__/
