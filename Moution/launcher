@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+cat > MouseTrail.desktop <<END
+[Desktop Entry]
+Type=Application
+Name=MouseTrail
+Name[zh_CN]=光标拖尾
+Icon=input-mouse
+Exec="$PWD/MouseTrail"
+Terminal=false
+Categories=Utility;
+END
+chmod +x MouseTrail.desktop

@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+temp=$(mktemp -d ./.build.XXXXXXXX)
+trap 'rm -f "$temp/test" "$temp/overlay"; rmdir "$temp"' EXIT
+compile() {
+    "${CXX:-c++}" -std=c++17 -O3 -Wall -Wextra -Wpedantic "$@"
+}
+compile test.cpp -o "$temp/test" -lXcursor
+"$temp/test"
+compile overlay.cpp -o "$temp/overlay" -lX11 -lXext -lXfixes -lXi
+mv "$temp/overlay" overlay

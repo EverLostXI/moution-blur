@@ -20,7 +20,7 @@ MouseBlur listens for movement through Raw Input and draws the cursor at its des
 
 ### Build from source
 
-Install Visual Studio 2022 with the **Desktop development with C++** workload and the Windows SDK. Open an x64 Developer Command Prompt in the repository root and run the following commands.
+Install Visual Studio 2022 with the **Desktop development with C++** workload and the Windows SDK. Open an x64 Developer Command Prompt in the repository's `MouseBlur` directory and run the following commands.
 
 ```bat
 windows\build.cmd
@@ -34,7 +34,7 @@ An exit code of `0` means the test passed. It checks the blur algorithm, cursor 
 
 MouseBlur supports Cinnamon on X11 with desktop compositing enabled. Native Wayland sessions are unsupported.
 
-On Linux Mint or Ubuntu, extract the Linux source archive, open a terminal in the extracted directory, and run the following commands.
+On Linux Mint or Ubuntu, open a terminal in the `MouseBlur` directory from the extracted Linux source archive or the cloned repository and run the following commands.
 
 ```sh
 sudo apt install build-essential libx11-dev libxfixes-dev libxi-dev python3-gi python3-cairo gir1.2-gtk-3.0 gir1.2-xapp-1.0

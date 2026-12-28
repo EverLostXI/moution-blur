@@ -15,6 +15,7 @@ jobs:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y libx11-dev libxfixes-dev libxi-dev
       - run: ./build && ./render --test && python3 -m py_compile MouseBlur
+        working-directory: MouseBlur
   windows:
     runs-on: windows-latest
     steps:
@@ -22,8 +23,10 @@ jobs:
         with:
           persist-credentials: false
       - run: windows\build.cmd
+        working-directory: MouseBlur
         shell: cmd
       - name: Check blur, cursor conversion, layered window and watchdog
+        working-directory: MouseBlur
         shell: pwsh
         run: |
           $p = Start-Process .\MouseBlur.exe -ArgumentList '--test' -PassThru
@@ -32,7 +35,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: MouseBlur-Windows-x64
-          path: MouseBlur.exe
+          path: MouseBlur/MouseBlur.exe
           if-no-files-found: error
   publish:
     if: startsWith(github.ref, 'refs/tags/v')
@@ -51,7 +54,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          git archive --format=tar.gz --prefix=MouseBlur/ -o MouseBlur-Linux-X11.tar.gz HEAD MouseBlur blur.h render.c build launcher README.md
+          git archive --format=tar.gz --prefix=MouseBlur/ -o MouseBlur-Linux-X11.tar.gz HEAD:MouseBlur MouseBlur blur.h render.c build launcher README.md
           sha256sum MouseBlur.exe MouseBlur-Linux-X11.tar.gz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "MouseBlur $GITHUB_REF_NAME" --notes-file RELEASE.md MouseBlur.exe MouseBlur-Linux-X11.tar.gz SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "MouseBlur $GITHUB_REF_NAME" --notes-file MouseBlur/RELEASE.md MouseBlur.exe MouseBlur-Linux-X11.tar.gz SHA256SUMS.txt
           gh release view "$GITHUB_REF_NAME" --json url,assets
