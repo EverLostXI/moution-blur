@@ -1,14 +1,13 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-cat > MouseTrail.desktop <<END
+cat > moution.desktop <<END
 [Desktop Entry]
 Type=Application
-Name=MouseTrail
-Name[zh_CN]=光标拖尾
+Name=moution
 Icon=input-mouse
-Exec="$PWD/MouseTrail"
+Exec="$PWD/moution"
 Terminal=false
 Categories=Utility;
 END
-chmod +x MouseTrail.desktop
+chmod +x moution.desktop

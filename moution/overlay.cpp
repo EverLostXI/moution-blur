@@ -39,7 +39,7 @@ static Window overlay(Display* d,Window root,XVisualInfo& visual) {
     Window win=XCreateWindow(d,root,0,0,DisplayWidth(d,visual.screen),DisplayHeight(d,visual.screen),
         0,32,InputOutput,visual.visual,
         CWOverrideRedirect|CWBackPixel|CWBorderPixel|CWColormap,&attr);
-    XStoreName(d,win,"MouseTrail overlay");
+    XStoreName(d,win,"moution overlay");
     XserverRegion empty=XFixesCreateRegion(d,nullptr,0);
     XFixesSetWindowShapeRegion(d,win,ShapeInput,0,0,empty);
     XFixesDestroyRegion(d,empty);
@@ -123,7 +123,7 @@ struct FrameBuffer {
 };
 
 struct Settings {
-    int tail=44, whiteTail=44, tween=130;
+    int tail=44, whiteTail=44, tween=90;
     bool solid=true, clicks=true;
     std::string input;
     bool receive() {

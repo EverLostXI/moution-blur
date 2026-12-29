@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import json
 import os
 from pathlib import Path
 import signal
@@ -14,10 +15,11 @@ from gi.repository import Gio, GLib, Gtk, XApp
 ROOT = Path(__file__).resolve().parent
 
 
-class MouseTrail(Gtk.Application):
+class Moution(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="io.github.EverLostXI.MouseTrail",
+        super().__init__(application_id="io.github.EverLostXI.moution",
                          flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.restart_state = None
         self.window = None
         self.worker = None
         self.update_id = 0
@@ -37,17 +39,28 @@ class MouseTrail(Gtk.Application):
             if action == "--off":
                 return 0
             self.build_window()
-            self.window.show_all()
-            self.enabled.set_active(True)
-        elif action == "open":
-            self.window.present()
-        else:
+            self.window.get_child().show_all()
+            state = json.loads(os.environ.pop("MOUTION_RESTART_STATE", "{}"))
+            if state:
+                self.tails[True].set_value(state["solid_ms"])
+                self.tails[False].set_value(state["white_ms"])
+                self.morph.set_value(state["morph"])
+                self.solid.set_active(state["solid"])
+                self.clicks.set_active(state["clicks"])
+                if state["visible"]:
+                    self.window.present()
+            if state.get("enabled", True):
+                self.enabled.set_active(True)
+            else:
+                self.change()
+        elif action != "open":
             self.enabled.set_active(not self.enabled.get_active()
                                     if action == "--toggle" else action == "--on")
         return 0
 
     def build_window(self):
-        self.window = Gtk.ApplicationWindow(application=self, title="MouseTrail")
+        self.window = Gtk.ApplicationWindow(application=self, title="moution")
+        self.window.connect("delete-event", lambda window, event: window.hide_on_delete())
         self.window.set_icon_name("input-mouse")
         self.window.set_resizable(False)
         self.window.set_border_width(22)
@@ -55,7 +68,7 @@ class MouseTrail(Gtk.Application):
         self.window.add(panel)
         header = Gtk.Box(spacing=16)
         title = Gtk.Label()
-        title.set_markup("<big><b>光标拖尾</b></big>")
+        title.set_markup("<big><b>moution</b></big>")
         header.pack_start(title, False, False, 0)
         self.enabled = Gtk.Switch(valign=Gtk.Align.CENTER)
         header.pack_end(self.enabled, False, False, 0)
@@ -111,7 +124,7 @@ class MouseTrail(Gtk.Application):
             self.schedule_configure()
 
         self.solid.connect("notify::active", switch_duration)
-        self.morph = scale("变形时长", 300, 10, 130)
+        self.morph = scale("变形时长", 300, 10, 90)
         row = Gtk.Box(spacing=12)
         label = Gtk.Label(label="点击特效", xalign=0)
         row.pack_start(label, True, True, 0)
@@ -122,7 +135,7 @@ class MouseTrail(Gtk.Application):
         row.pack_end(self.clicks, False, False, 0)
         panel.add(row)
         panel.add(Gtk.Separator())
-        note = Gtk.Label(label="最小化后继续运行，关闭窗口恢复系统光标。", xalign=0)
+        note = Gtk.Label(label="关闭窗口后继续运行，可从托盘菜单退出。", xalign=0)
         note.get_style_context().add_class("dim-label")
         panel.add(note)
 
@@ -131,7 +144,8 @@ class MouseTrail(Gtk.Application):
         self.toggle_item.connect("activate", lambda *_: self.enabled.set_active(
             not self.enabled.get_active()))
         self.menu.append(self.toggle_item)
-        for label, action in [("显示控制窗口", self.window.present), ("退出", self.quit)]:
+        for label, action in [("显示主窗口", self.window.present), ("重新部署", self.restart),
+                              ("退出", self.quit)]:
             item = Gtk.MenuItem(label=label)
             item.connect("activate", lambda _, fn=action: fn())
             self.menu.append(item)
@@ -143,6 +157,18 @@ class MouseTrail(Gtk.Application):
         self.icon.set_visible(True)
         self.enabled.connect("notify::active", self.change)
         GLib.timeout_add(250, self.check)
+
+    def restart(self):
+        self.restart_state = {
+            "enabled": self.enabled.get_active(),
+            "visible": self.window.get_visible(),
+            "solid": self.solid.get_active(),
+            "solid_ms": self.tails[True].get_value(),
+            "white_ms": self.tails[False].get_value(),
+            "morph": self.morph.get_value(),
+            "clicks": self.clicks.get_active(),
+        }
+        self.quit()
 
     def schedule_configure(self, *_):
         if self.worker and not self.update_id:
@@ -167,7 +193,7 @@ class MouseTrail(Gtk.Application):
         on = self.enabled.get_active()
         self.status.set_text("正在启动…" if on else "已暂停，正在使用系统光标")
         self.toggle_item.set_label("暂停效果" if on else "启用效果")
-        self.icon.set_tooltip_text("MouseTrail · " + ("已开启" if on else "已暂停"))
+        self.icon.set_tooltip_text("moution · " + ("已开启" if on else "已暂停"))
         if on:
             try:
                 self.worker = subprocess.Popen([ROOT / "overlay", "--managed"], bufsize=0,
@@ -215,7 +241,12 @@ class MouseTrail(Gtk.Application):
         Gtk.Application.do_shutdown(self)
 
 
-app = MouseTrail()
+app = Moution()
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: app.quit() or False)
-sys.exit(app.run(sys.argv))
+result = app.run(sys.argv)
+# Wait for shutdown to stop the overlay and release the application ID.
+if app.restart_state is not None:
+    os.environ["MOUTION_RESTART_STATE"] = json.dumps(app.restart_state)
+    os.execl(sys.executable, sys.executable, str(ROOT / "moution"))
+sys.exit(result)

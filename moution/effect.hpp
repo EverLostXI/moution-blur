@@ -270,9 +270,11 @@ public:
         if(held || age<up) return {press,lightAt(age)};
         double elapsed=age-up;
         if(elapsed>=release) return {};
-        // A single shallow overshoot, then settle exactly on the native bitmap.
-        float spring=elapsed<108 ? mix(1.f,-.14f,ease(elapsed/108))
-                                 : -.14f*(1-ease((elapsed-108)/(release-108)));
+        // A quicker rebound followed by a softer return to native size.
+        constexpr double rebound=88;
+        constexpr float overshoot=.25f;
+        float spring=elapsed<rebound ? mix(1.f,-overshoot,ease(elapsed/rebound))
+                                     : -overshoot*(1-ease((elapsed-rebound)/(release-rebound)));
         return {peak*spring,lightAt(up)*(1-ease(elapsed/98))};
     }
     bool active(double now) const {
@@ -305,7 +307,7 @@ inline Shape pressedShape(const Shape& s,ClickPose pose) {
     out.center=s.center*size;
     out.extent=s.extent*size;
     out.scale=s.scale*size;
-    auto brighten=[&](float c) { return mix(c,255.f,.32f*pose.light); };
+    auto brighten=[&](float c) { return mix(c,255.f,.40f*pose.light); };
     out.color={brighten(s.color.r),brighten(s.color.g),brighten(s.color.b)};
     float weight=ease(std::abs(pose.press)/.22f);
     for(int j=0;j<s.h;++j) for(int i=0;i<s.w;++i) {

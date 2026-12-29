@@ -38,6 +38,9 @@ static void test() {
     click.button(1,false,5);
     assert(click.at(30).light>click.at(30).press);
     assert(click.at(48).press==1 && click.at(100).press<1);
+    auto bounce=click.at(136);
+    assert(std::abs(pressedShape(arrow,bounce).scale-1.035f*arrow.scale)<.001f);
+    assert(click.at(120).press>bounce.press && click.at(156).press>bounce.press);
     assert(click.at(156).press<0 && click.at(156).light==0);
     assert(!click.at(232).visible() && !click.active(232));
     click.button(1,true,400);
@@ -51,7 +54,8 @@ static void test() {
     click.button(1,false,900);
     assert(!click.at(1100).visible());
     auto small=pressedShape(arrow,{1,1});
-    assert(small.extent.x<arrow.extent.x && small.color.r>arrow.color.r);
+    assert(std::abs(small.extent.x-.86f*arrow.extent.x)<.001f);
+    assert(small.color.r==mix(arrow.color.r,255.f,.40f));
     Transition animation;
     animation.set(arrow,0,120);
     animation.set(text,10,120);
@@ -330,4 +334,4 @@ static void test() {
         }
     }
 }
-int main() { test(); puts("MouseTrail tests passed"); return 0; }
+int main() { test(); puts("moution tests passed"); return 0; }
