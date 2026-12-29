@@ -26,6 +26,8 @@ static int rawMotion(Display* d,Window root) {
        XIQueryVersion(d,&major,&minor)!=Success || (major==2 && minor<1)) return false;
     unsigned char bits[XIMaskLen(XI_RawMotion)]={};
     XISetMask(bits,XI_RawMotion);
+    XISetMask(bits,XI_RawButtonPress);
+    XISetMask(bits,XI_RawButtonRelease);
     XIEventMask mask={XIAllMasterDevices,sizeof bits,bits};
     return XISelectEvents(d,root,&mask,1)==Success ? opcode : 0;
 }
@@ -34,7 +36,8 @@ static Window overlay(Display* d,Window root,XVisualInfo& visual) {
     XSetWindowAttributes attr{};
     attr.override_redirect=True;
     attr.colormap=XCreateColormap(d,root,visual.visual,AllocNone);
-    Window win=XCreateWindow(d,root,0,0,side,side,0,32,InputOutput,visual.visual,
+    Window win=XCreateWindow(d,root,0,0,DisplayWidth(d,visual.screen),DisplayHeight(d,visual.screen),
+        0,32,InputOutput,visual.visual,
         CWOverrideRedirect|CWBackPixel|CWBorderPixel|CWColormap,&attr);
     XStoreName(d,win,"MouseTrail overlay");
     XserverRegion empty=XFixesCreateRegion(d,nullptr,0);
@@ -49,8 +52,79 @@ static Window overlay(Display* d,Window root,XVisualInfo& visual) {
     return win;
 }
 
+static bool pointerPosition(Display* d,Window root,int& x,int& y) {
+    Window r,child;
+    int wx,wy;
+    unsigned mask;
+    return XQueryPointer(d,root,&r,&child,&x,&y,&wx,&wy,&mask);
+}
+
+// Keep the window stationary. Stage all tiles before sampling the hotspot
+// again, so expensive strokes cannot pin the head to a stale mouse report.
+struct FrameBuffer {
+    Display* d;
+    Window root,win;
+    GC gc;
+    Pixmap back=None;
+    static constexpr int pad=128;
+    struct Rect {
+        int l=0,t=0,r=0,b=0;
+        void include(Rect other) {
+            if(other.r<=other.l) return;
+            if(r<=l) { *this=other; return; }
+            l=std::min(l,other.l); t=std::min(t,other.t);
+            r=std::max(r,other.r); b=std::max(b,other.b);
+        }
+    };
+    Rect staged{},displayed{};
+
+    void resize(int width,int height) {
+        if(back) XFreePixmap(d,back);
+        back=XCreatePixmap(d,win,width+2*pad,height+2*pad,32);
+        XFillRectangle(d,back,gc,0,0,width+2*pad,height+2*pad);
+        XResizeWindow(d,win,width,height);
+        staged=displayed={};
+    }
+
+    void clearStage() {
+        if(staged.r>staged.l)
+            XFillRectangle(d,back,gc,staged.l+pad,staged.t+pad,
+                           staged.r-staged.l,staged.b-staged.t);
+        staged={};
+    }
+
+    bool present(XImage* im,Renderer& renderer,const Shape& head,const std::vector<Point>& path,
+                 bool solid,int& x,int& y) {
+        clearStage();
+        auto upload=[&](Bounds box,int tx,int ty) {
+            int dx=x-origin+tx+box.x0,dy=y-origin+ty+box.y0;
+            XPutImage(d,back,gc,im,box.x0,box.y0,dx+pad,dy+pad,box.width(),box.height());
+            staged.include({dx,dy,dx+box.width(),dy+box.height()});
+        };
+        renderer.render(head,path,solid,upload);
+        int oldX=x,oldY=y;
+        if(!pointerPosition(d,root,x,y)) return false;
+        int dx=x-oldX,dy=y-oldY;
+        // Padding leaves transparent pixels around the screen even when the
+        // source rectangle shifts. For a larger jump, discard the stale path
+        // and show the complete glyph immediately, without moving the pointer.
+        if(std::abs(dx)>pad || std::abs(dy)>pad) {
+            clearStage();
+            upload(renderer.draw(head,{}),0,0);
+            dx=dy=0;
+        }
+        Rect dirty=displayed;
+        displayed={staged.l+dx,staged.t+dy,staged.r+dx,staged.b+dy};
+        dirty.include(displayed);
+        XCopyArea(d,back,win,gc,dirty.l+pad-dx,dirty.t+pad-dy,
+                  dirty.r-dirty.l,dirty.b-dirty.t,dirty.l,dirty.t);
+        return true;
+    }
+};
+
 struct Settings {
-    int tail=44, tween=130;
+    int tail=44, whiteTail=44, tween=130;
+    bool solid=true, clicks=true;
     std::string input;
     bool receive() {
         char buffer[128];
@@ -59,8 +133,12 @@ struct Settings {
         input.append(buffer,n);
         size_t end;
         while((end=input.find('\n'))!=std::string::npos) {
-            int a,b;
-            if(std::sscanf(input.substr(0,end).c_str(),"%d %d",&a,&b)==2) {
+            int a,b,fill=1,white=0,click=1;
+            int fields=std::sscanf(input.substr(0,end).c_str(),"%d %d %d %d %d",&a,&b,&fill,&white,&click);
+            if(fields>=2) {
+                whiteTail=std::clamp(fields>=4 ? white : a,0,160);
+                solid=fill!=0;
+                clicks=click!=0;
                 tail=std::clamp(a,0,160);
                 tween=std::clamp(b,0,300);
             }
@@ -100,6 +178,11 @@ int main(int argc,char** argv) {
     Renderer renderer;
     Window win=overlay(d,root,vi);
     GC gc=XCreateGC(d,win,0,nullptr);
+    XSetGraphicsExposures(d,gc,False);
+    XSetForeground(d,gc,0);
+    XSelectInput(d,root,StructureNotifyMask);
+    FrameBuffer frames{d,root,win,gc};
+    frames.resize(DisplayWidth(d,screen),DisplayHeight(d,screen));
     XImage* im=XCreateImage(d,vi.visual,32,ZPixmap,0,(char*)renderer.pixels.data(),side,side,32,0);
     if(!im || im->bytes_per_line!=4*side || im->bits_per_pixel!=32) return 2;
     XFixesSelectCursorInput(d,root,XFixesDisplayCursorNotifyMask);
@@ -108,7 +191,10 @@ int main(int argc,char** argv) {
     Settings settings;
     History history;
     Transition animation;
+    Click click;
+    Shape pressed;
     bool dirty=true, hidden=false, running=false, redraw=false, supported=false;
+    constexpr double frameMs=4;
     double lastFrame=0, beat=0;
     int lastX=-1,lastY=-1;
     auto restore=[&] {
@@ -120,14 +206,17 @@ int main(int argc,char** argv) {
     };
     while(!stopping) {
         double now=clockMs();
-        int wait=xi ? 35 : 4;
+        // Some accelerated/warped positions arrive without XI_RawMotion.
+        // Bound the fallback delay even if the previous trail has ended.
+        int wait=xi && !supported ? 35 : 4;
         if(running || redraw)
-            wait=std::min(wait,std::max(0,int(std::ceil(lastFrame+(redraw?3:8)-now))));
+            wait=std::min(wait,std::max(0,int(std::ceil(lastFrame+frameMs-now))));
         if(dirty || XPending(d)) wait=0;
         int ready=poll(fds,2,wait);
         if(ready<0) continue;
         if(fds[1].revents) {
             if(!settings.receive()) break;
+            if(!settings.clicks) click={};
             redraw=supported;
         }
         Time first=0,last=0;
@@ -135,11 +224,22 @@ int main(int argc,char** argv) {
         while(XPending(d)) {
             XEvent e;
             XNextEvent(d,&e);
+            if(e.type==ConfigureNotify && e.xconfigure.window==root) {
+                frames.resize(e.xconfigure.width,e.xconfigure.height);
+                history.clear();
+                redraw=supported;
+            }
             if(e.type==ev+XFixesCursorNotify) dirty=true;
             if(e.type==GenericEvent && XGetEventData(d,&e.xcookie)) {
                 if(e.xcookie.extension==xi && e.xcookie.evtype==XI_RawMotion) {
                     last=static_cast<XIRawEvent*>(e.xcookie.data)->time;
                     if(reports++==0) first=last;
+                }
+                if(settings.clicks && e.xcookie.extension==xi &&
+                   (e.xcookie.evtype==XI_RawButtonPress || e.xcookie.evtype==XI_RawButtonRelease)) {
+                    auto raw=static_cast<XIRawEvent*>(e.xcookie.data);
+                    click.button(raw->detail,e.xcookie.evtype==XI_RawButtonPress,clockMs());
+                    redraw|=supported;
                 }
                 XFreeEventData(d,&e.xcookie);
             }
@@ -147,7 +247,7 @@ int main(int argc,char** argv) {
         if(stopping) break;
         // Recover intermediate desktop positions if more than one report
         // arrived during a frame. A final pointer query alone loses corners.
-        if(supported && reports>1 && settings.tail && XDisplayMotionBufferSize(d)) {
+        if(supported && reports>1 && (settings.tail || settings.whiteTail) && XDisplayMotionBufferSize(d)) {
             int count=0;
             auto path=XGetMotionEvents(d,root,first,last,&count);
             if(path) {
@@ -161,14 +261,14 @@ int main(int argc,char** argv) {
             }
         }
         // Always place the hotspot at the current accelerated position.
-        Window r,child;
-        int x,y,wx,wy;
-        unsigned mask;
-        if(!XQueryPointer(d,root,&r,&child,&x,&y,&wx,&wy,&mask)) break;
-        now=clockMs();
+        int x,y;
         if(dirty) {
             XFixesCursorImage* c=XFixesGetCursorImage(d);
             if(!c) break;
+            // Read the glyph and its hotspot position in the same X reply.
+            x=c->x;
+            y=c->y;
+            now=clockMs();
             Shape next=Shape::read(c->pixels,c->width,c->height,c->xhot,c->yhot,c->name);
             XFree(c);
             supported=next.styled;
@@ -179,6 +279,9 @@ int main(int argc,char** argv) {
                 history.clear();
                 running=redraw=false;
             }
+        } else {
+            if(!pointerPosition(d,root,x,y)) break;
+            now=clockMs();
         }
         if(now-beat>=400) {
             if(!XGetSelectionOwner(d,cm) || write(STDOUT_FILENO,".\n",2)!=2) break;
@@ -187,23 +290,35 @@ int main(int argc,char** argv) {
         }
         if(supported) {
             bool moved=x!=lastX || y!=lastY;
-            history.push({float(x),float(y)},now);
+            Point current={float(x),float(y)};
+            history.push(current,now);
+            // A mid-morph cursor can have a different visible tip location.
+            // Keep the target glyph registered to the hotspot during a flick.
+            if(animation.active(now) &&
+               (history.fast(now) || (current-Point{float(lastX),float(lastY)}).length()>512))
+                animation.finish();
             redraw |= moved || dirty;
-            if((redraw || running) && (dirty || now-lastFrame >= (redraw?2.5:7.5))) {
-                const Shape& head=animation.at(now);
-                Bounds box=renderer.draw(head,history.path(now,settings.tail));
-                XMoveWindow(d,win,x-origin,y-origin);
+            if((redraw || running) && (dirty || now-lastFrame >= frameMs)) {
+                const Shape& base=animation.at(now);
+                ClickPose pose=click.at(now);
+                if(pose.visible()) pressed=pressedShape(base,pose);
+                const Shape& head=pose.visible() ? pressed : base;
+                bool solid=settings.solid && !animation.whiteOnly(now);
+                int duration=solid ? settings.tail : settings.whiteTail;
+                auto path=history.trailPath(now,duration,head.scale,solid);
                 if(!hidden) XMapRaised(d,win);
-                XPutImage(d,win,gc,im,box.x0,box.y0,box.x0,box.y0,box.width(),box.height());
+                int shownX=x,shownY=y;
+                if(!frames.present(im,renderer,head,path,solid,shownX,shownY)) break;
                 if(!hidden) {
-                    XSync(d,False);
                     XFixesHideCursor(d,root);
                     hidden=true;
                 } else if(dirty) XRaiseWindow(d,win);
                 XFlush(d);
                 lastFrame=now;
-                running=history.active(now,settings.tail) || animation.active(now);
-                redraw=false;
+                running=animation.active(now) || click.active(now) || !path.empty();
+                // Keep the original sample in history order. A newer position
+                // seen at presentation must also get its own path update.
+                redraw=shownX!=x || shownY!=y;
             }
         }
         lastX=x; lastY=y;
@@ -212,6 +327,7 @@ int main(int argc,char** argv) {
     restore();
     im->data=nullptr;
     XDestroyImage(im);
+    XFreePixmap(d,frames.back);
     XFreeGC(d,gc);
     XDestroyWindow(d,win);
     XCloseDisplay(d);

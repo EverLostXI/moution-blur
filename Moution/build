@@ -10,3 +10,4 @@ compile test.cpp -o "$temp/test" -lXcursor
 "$temp/test"
 compile overlay.cpp -o "$temp/overlay" -lX11 -lXext -lXfixes -lXi
 mv "$temp/overlay" overlay
+./launcher

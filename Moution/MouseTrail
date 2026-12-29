@@ -64,30 +64,63 @@ class MouseTrail(Gtk.Application):
         panel.add(self.status)
         panel.add(Gtk.Separator())
 
-        def scale(label, maximum, step, default):
+        row = Gtk.Box(spacing=12)
+        label = Gtk.Label(label="实心拖尾", xalign=0)
+        row.pack_start(label, True, True, 0)
+        self.solid = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.solid.set_active(True)
+        label.set_mnemonic_widget(self.solid)
+        row.pack_end(self.solid, False, False, 0)
+        panel.add(row)
+        hint = Gtk.Label(label="关闭后只保留白色渐变，光标保持原形。", xalign=0)
+        hint.get_style_context().add_class("dim-label")
+        panel.add(hint)
+
+        def scale(label, maximum, step, default, parent=panel):
             row = Gtk.Box()
             row.pack_start(Gtk.Label(label=label), False, False, 0)
             value = Gtk.Label()
             row.pack_end(value, False, False, 0)
-            panel.add(row)
+            parent.add(row)
             slider = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, maximum, step)
             slider.set_draw_value(False)
             slider.set_size_request(340, -1)
             slider.set_value(default)
-            panel.add(slider)
+            parent.add(slider)
 
             def changed(widget):
-                ms = int(widget.get_value())
-                value.set_text(f"{ms} 毫秒" if ms else "关闭")
-                if self.worker and not self.update_id:
-                    self.update_id = GLib.timeout_add(20, self.configure)
+                amount = int(widget.get_value())
+                value.set_text(f"{amount} 毫秒" if amount else "关闭")
+                self.schedule_configure()
 
             slider.connect("value-changed", changed)
             changed(slider)
             return slider
 
-        self.tail = scale("拖尾时长", 160, 4, 44)
+        durations = Gtk.Stack()
+        panel.add(durations)
+        self.tails = {}
+        for solid, title in ((True, "实心拖尾时长"), (False, "白色拖尾时长")):
+            group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            durations.add(group)
+            self.tails[solid] = scale(title, 160, 4, 44, group)
+
+        def switch_duration(button, *_):
+            slider = self.tails[button.get_active()]
+            durations.set_visible_child(slider.get_parent())
+            self.schedule_configure()
+
+        self.solid.connect("notify::active", switch_duration)
         self.morph = scale("变形时长", 300, 10, 130)
+        row = Gtk.Box(spacing=12)
+        label = Gtk.Label(label="点击特效", xalign=0)
+        row.pack_start(label, True, True, 0)
+        self.clicks = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.clicks.set_active(True)
+        self.clicks.connect("notify::active", self.schedule_configure)
+        label.set_mnemonic_widget(self.clicks)
+        row.pack_end(self.clicks, False, False, 0)
+        panel.add(row)
         panel.add(Gtk.Separator())
         note = Gtk.Label(label="最小化后继续运行，关闭窗口恢复系统光标。", xalign=0)
         note.get_style_context().add_class("dim-label")
@@ -111,11 +144,18 @@ class MouseTrail(Gtk.Application):
         self.enabled.connect("notify::active", self.change)
         GLib.timeout_add(250, self.check)
 
+    def schedule_configure(self, *_):
+        if self.worker and not self.update_id:
+            self.update_id = GLib.timeout_add(20, self.configure)
+
     def configure(self):
         self.update_id = 0
         if self.worker:
             try:
-                values = f"{int(self.tail.get_value())} {int(self.morph.get_value())}\n"
+                solid = self.solid.get_active()
+                ms = int(self.tails[True].get_value())
+                white_ms = int(self.tails[False].get_value())
+                values = f"{ms} {int(self.morph.get_value())} {int(solid)} {white_ms} {int(self.clicks.get_active())}\n"
                 self.worker.stdin.write(values.encode())
                 self.worker.stdin.flush()
             except OSError:
