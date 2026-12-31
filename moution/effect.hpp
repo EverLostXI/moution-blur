@@ -52,6 +52,7 @@ struct Cell {
     float accent=0; // Black alignment marks on coloured corner cursors.
 };
 struct Shape {
+    static constexpr int padding=5;
     int x=0, y=0, w=0, h=0;
     std::vector<Cell> grid;
     Point center, extent;
@@ -138,7 +139,7 @@ struct Shape {
         if(width<1 || height<1 || width>maxSprite || height>maxSprite ||
            hx<0 || hy<0 || hx>=width || hy>=height) return s;
         s.name=label ? label : "";
-        constexpr int pad=5;
+        constexpr int pad=padding;
         s.x=-hx-pad; s.y=-hy-pad;
         s.w=width+2*pad; s.h=height+2*pad;
         s.grid.resize(s.w*s.h, {0,-.5f,-.5f});
@@ -235,6 +236,36 @@ struct Shape {
             return interpolate(row[0],row[1],row[w],row[w+1]);
         }
         return interpolate(at(i,j),at(i+1,j),at(i,j+1),at(i+1,j+1));
+    }
+};
+
+// XFixes can announce the same artwork under different cursor IDs.
+// Compare all inputs to Shape::read before reusing its distance fields.
+class CursorCache {
+    std::array<Shape,8> recent;
+    size_t next=0;
+public:
+    template<class T>
+    Shape read(const T* pixels,int w,int h,int hx,int hy,const char* name) {
+        for(const auto& s:recent) {
+            if(!s.styled || s.w!=w+2*Shape::padding || s.h!=h+2*Shape::padding ||
+               s.x!=-hx-Shape::padding || s.y!=-hy-Shape::padding ||
+               s.name!=(name ? name : "")) continue;
+            bool same=true;
+            for(int y=0;y<h && same;++y) for(int x=0;x<w;++x) {
+                if(s.at(x-hx,y-hy).pixel!=Pixel(pixels[y*w+x])) {
+                    same=false;
+                    break;
+                }
+            }
+            if(same) return s;
+        }
+        Shape result=Shape::read(pixels,w,h,hx,hy,name);
+        if(result.styled) {
+            recent[next]=result;
+            next=(next+1)%recent.size();
+        }
+        return result;
     }
 };
 
@@ -348,6 +379,7 @@ inline Pixel samplePixel(const Shape& s,Point p) {
     if(x<s.x-1 || y<s.y-1 || x>=s.x+s.w || y>=s.y+s.h) return 0;
     if(x>=s.x && x+1<s.x+s.w && y>=s.y && y+1<s.y+s.h) {
         const Cell* a=&s.grid[(y-s.y)*s.w+x-s.x];
+        if(!(a[0].pixel|a[1].pixel|a[s.w].pixel|a[s.w+1].pixel)) return 0;
         return blend(blend(a[0].pixel,a[1].pixel,p.x-x),
                      blend(a[s.w].pixel,a[s.w+1].pixel,p.x-x),p.y-y);
     }
@@ -427,9 +459,9 @@ inline void expose(std::vector<ExposurePixel>& layers,const Shape& head,
             if(!p) continue;
             ExposurePixel* dst=&layers[(top+j)*head.w+left+i];
             dst[0].add(p,tl);
-            dst[1].add(p,tr);
-            dst[head.w].add(p,bl);
-            dst[head.w+1].add(p,br);
+            if(tr) dst[1].add(p,tr);
+            if(bl) dst[head.w].add(p,bl);
+            if(br) dst[head.w+1].add(p,br);
         }
 }
 
@@ -458,13 +490,19 @@ inline Shape scrollFrame(const Shape& glyph,Point motion,const Scroll& scroll,do
     // the existing samples when the blur crosses a pixel boundary.
     std::vector<ExposurePixel> layers(head.grid.size());
     float strength=distance/(distance+1.f);
+    Shape previous;
+    Point lastTilt;
     for(int step=0;step<6;++step) {
         Point past=scroll.sample(now-8*step-4)*visibility;
         float change=(past-motion).length();
         if(change>.42f) past=motion+(past-motion)*(.42f/change);
-        Shape previous;
-        if(change>.005f) previous=scrolledShape(glyph,past,true);
-        const Shape& echo=previous.grid.empty() ? sharp : previous;
+        // A steady scroll often repeats the same projection across samples.
+        bool tilted=change>.005f;
+        if(tilted && (previous.grid.empty() || past.x!=lastTilt.x || past.y!=lastTilt.y)) {
+            previous=scrolledShape(glyph,past,true);
+            lastTilt=past;
+        }
+        const Shape& echo=tilted ? previous : sharp;
 
         // Distribute each nontransparent source pixel bilinearly. This
         // avoids scanning the enlarged canvas for every exposure sample.
@@ -962,7 +1000,7 @@ class Renderer {
     // A diagonal stroke can cover only a small fraction of its bounding
     // box. Keep the upload rectangle intact but composite touched rows only.
     struct Span {
-        int begin,end;
+        int begin=side,end=0;
         void include(int l,int r) { begin=std::min(begin,l); end=std::max(end,r); }
     };
     std::array<Span,side> touched;
@@ -1042,20 +1080,25 @@ class Renderer {
                      std::ceil(center.x+end.x+margin)+1,std::ceil(center.y+end.y+margin)+1);
         box.include(rect.x0,rect.y0,rect.x1,rect.y1);
         touch(rect);
-        for(int y=rect.y0;y<rect.y1;++y) for(int x=rect.x0;x<rect.x1;++x) {
-            float& ink=field[y*side+x];
-            if(ink>=.5f) continue;
-            Point p={x-center.x,y-center.y};
-            float d=1000;
-            // The minimum can only decrease. Once outside the antialiased
-            // stroke, the remaining half-planes cannot add coverage.
-            for(auto plane:planes) {
-                d=std::min(d,plane.distance-plane.p.dot(p));
-                if(d<=-stroke-.5f) break;
+        // Evaluate a row at a time so independent distances can use SIMD.
+        // Preserve the original dot product and plane order for each pixel.
+        std::array<float,side> distances;
+        for(int y=rect.y0;y<rect.y1;++y) {
+            std::fill_n(distances.data()+rect.x0,rect.width(),1000.f);
+            for(const auto& plane:planes) {
+                float vertical=plane.p.y*(y-center.y);
+                for(int x=rect.x0;x<rect.x1;++x) {
+                    float d=plane.distance-(plane.p.x*(x-center.x)+vertical);
+                    distances[x]=std::min(distances[x],d);
+                }
             }
-            if(d<=-stroke-.5f) continue;
-            float base=std::max(ink,s.at(x-origin,y-origin).ink);
-            if(d>base) ink=mix(base,d,amount);
+            for(int x=rect.x0;x<rect.x1;++x) {
+                float& ink=field[y*side+x];
+                float d=distances[x];
+                if(ink>=.5f || d<=-stroke-.5f) continue;
+                float base=std::max(ink,s.at(x-origin,y-origin).ink);
+                if(d>base) ink=mix(base,d,amount);
+            }
         }
     }
 
@@ -1133,13 +1176,13 @@ class Renderer {
                 float& ink=field[y*side+x];
                 if(ink>=.5f) continue;
                 auto c=columns[x];
-                float d=radius-std::sqrt(c.dx*c.dx+dy*dy);
                 auto p=row+c.index;
                 float native=mix(mix(p[0],p[1],c.u),mix(p[stride],p[stride+1],c.u),v)*nativeSize;
                 // Beyond the source grid its constant outside value is
                 // unreliable after scaling. Bound it by the scaled glyph.
                 native=std::min({native,c.limit,limit});
-                d=mix(native,d,roundness);
+                float d=native;
+                if(roundness>0) d=mix(native,radius-std::sqrt(c.dx*c.dx+dy*dy),roundness);
                 ink=std::max(ink,d-inset);
             }
         }
@@ -1300,11 +1343,16 @@ class Renderer {
     }
     Bounds tile(const Shape& s,float length,bool solid,int tx,int ty) {
         for(int y=previous.y0;y<previous.y1;++y) {
-            std::fill_n(field.data()+y*side+previous.x0,previous.width(),-1000.f);
-            std::fill_n(pixels.data()+y*side+previous.x0,previous.width(),0);
+            // All writes, including the transition blend, stay inside these spans.
+            auto& row=touched[y];
+            if(row.begin>=row.end) continue;
+            std::fill_n(field.data()+y*side+row.begin,row.end-row.begin,-1000.f);
+            std::fill_n(pixels.data()+y*side+row.begin,row.end-row.begin,0);
+            row={};
         }
         Bounds box;
         if(tx==0 && ty==0) box.include(origin+s.x,origin+s.y,origin+s.x+s.w,origin+s.y+s.h);
+        touch(box);
         if(length==0) {
             // No trail: copy the premultiplied face without compositing.
             for(int y=box.y0;box.width() && y<box.y1;++y) {
@@ -1315,8 +1363,6 @@ class Renderer {
             previous=box;
             return box;
         }
-        touched.fill({side,0});
-        touch(box);
         float stroke=1.82f*s.scale;
         float strength=s.trailOpacity*sweep(s,length,stroke,box,solid,tx,ty);
         for(int y=box.y0;y<box.y1;++y) for(int x=touched[y].begin;x<touched[y].end;++x) {
@@ -1355,6 +1401,25 @@ class Renderer {
 public:
     std::vector<Pixel> pixels=std::vector<Pixel>(side*side);
 
+    // The staging pixmap is cleared before upload. For large diagonal
+    // trails omit transparent margins, keeping small uploads in one request.
+    template<class Upload>
+    void uploadBands(Bounds box,Upload upload) const {
+        constexpr int rows=32;
+        if(box.width()*box.height()<=16384 || box.height()<=rows) {
+            upload(box);
+            return;
+        }
+        for(int top=box.y0;top<box.y1;top+=rows) {
+            Bounds band;
+            for(int y=top;y<std::min(top+rows,box.y1);++y) {
+                auto span=touched[y];
+                if(span.begin<span.end) band.include(span.begin,y,span.end,y+1);
+            }
+            if(band.width()) upload(band);
+        }
+    }
+
     // Sample once for the entire time window. Continue the same curve and
     // opacity ramp across tile boundaries, using one reusable pixel buffer.
     template<class Upload>
@@ -1384,10 +1449,14 @@ public:
         // Save just the solid footprint. The white sweep may span several
         // tiles; composite each once, including any longer solid-only tip.
         Bounds saved=draw(s,t.solid,true);
-        solidTile.resize(saved.width()*saved.height());
-        for(int y=saved.y0;y<saved.y1;++y)
-            std::copy_n(&pixels[y*side+saved.x0],saved.width(),
-                        &solidTile[(y-saved.y0)*saved.width()]);
+        const auto solidRows=touched;
+        solidTile.clear();
+        for(int y=saved.y0;y<saved.y1;++y) {
+            auto row=solidRows[y];
+            if(row.begin>=row.end) continue;
+            auto start=pixels.begin()+y*side;
+            solidTile.insert(solidTile.end(),start+row.begin,start+row.end);
+        }
         // Blend pairs of premultiplied channels together. The weights
         // sum to 256, so channel sums including rounding fit in 16 bits.
         unsigned w=std::lround(t.whiteMix*256);
@@ -1397,12 +1466,16 @@ public:
         render(s,t.white,false,[&](Bounds box,int tx,int ty) {
             bool centre=tx==0 && ty==0;
             if(centre) box.include(saved.x0,saved.y0,saved.x1,saved.y1);
-            for(int y=box.y0;y<box.y1;++y) for(int x=box.x0;x<box.x1;++x) {
-                Pixel a=0;
-                if(centre && x>=saved.x0 && x<saved.x1 && y>=saved.y0 && y<saved.y1)
-                    a=solidTile[(y-saved.y0)*saved.width()+x-saved.x0];
-                Pixel& b=pixels[y*side+x];
-                if(a!=b) b=(pair(a,b)>>8)|pair(a>>8,b>>8);
+            size_t offset=0;
+            for(int y=box.y0;y<box.y1;++y) {
+                Span solid=centre ? solidRows[y] : Span{};
+                auto& row=touched[y];
+                row.include(solid.begin,solid.end);
+                for(int x=row.begin;x<row.end;++x) {
+                    Pixel a=x>=solid.begin && x<solid.end ? solidTile[offset++] : 0;
+                    Pixel& b=pixels[y*side+x];
+                    if(a!=b) b=(pair(a,b)>>8)|pair(a>>8,b>>8);
+                }
             }
             previous=box;
             upload(box,tx,ty);

@@ -45,14 +45,19 @@ struct PagePatch {
             while(count<int(features.size()) && features[count].y<y) ++count;
             first[y]=count;
         }
+        // Only discard scores below the relative threshold. On sparse
+        // frames even a score below eight can trigger the 80% early stop.
+        int minimum=int(std::ceil(.12f*features.size()));
         int best=0;
         Point result;
         auto check=[&](int dx,int dy) {
             int begin=first[std::max(0,6+dy)],end=first[std::min(side,side-6+dy)];
-            if(end-begin<=best) return;
+            int needed=std::max(minimum,best+1);
+            if(end-begin<needed) return;
             int votes=0,left=side,top=side,right=0,bottom=0;
             int delta=dy*side+dx;
             for(int index=begin;index<end;++index) {
+                if(!(index&31) && votes+end-index<needed) return;
                 const auto& f=features[index];
                 int x=f.x-dx;
                 if(unsigned(x-6)>=side-12) continue;

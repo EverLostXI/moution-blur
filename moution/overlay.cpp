@@ -286,7 +286,10 @@ struct FrameBuffer {
         clearStage();
         auto upload=[&](Bounds box,int tx,int ty) {
             int dx=x-origin+tx+box.x0,dy=y-origin+ty+box.y0;
-            XPutImage(d,back,gc,im,box.x0,box.y0,dx+pad,dy+pad,box.width(),box.height());
+            renderer.uploadBands(box,[&](Bounds band) {
+                XPutImage(d,back,gc,im,band.x0,band.y0,dx+pad+band.x0-box.x0,
+                          dy+pad+band.y0-box.y0,band.width(),band.height());
+            });
             staged.include({dx,dy,dx+box.width(),dy+box.height()});
         };
         renderer.renderTrails(head,trails,upload);
@@ -399,6 +402,7 @@ int main(int argc,char** argv) {
     History history;
     std::vector<History::Sample> intermediate;
     Transition animation;
+    CursorCache cursors;
     OverviewLink overview;
     OverviewEye eye;
     float progress=0;
@@ -510,7 +514,7 @@ int main(int argc,char** argv) {
             XFixesCursorImage* c=XFixesGetCursorImage(d);
             if(!c) break;
             now=clockMs();
-            Shape next=Shape::read(c->pixels,c->width,c->height,c->xhot,c->yhot,c->name);
+            Shape next=cursors.read(c->pixels,c->width,c->height,c->xhot,c->yhot,c->name);
             XFree(c);
             supported=next.styled;
             animation.set(std::move(next),now,settings.tween);

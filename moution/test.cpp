@@ -701,7 +701,46 @@ static void testRightClick() {
     }
 }
 
+static void testReuse() {
+    CursorCache cache;
+    auto im=XcursorLibraryLoadImage("left_ptr","Bibata-Modern-Classic",31);
+    assert(im);
+    auto read=[&](int hx,const char* name) {
+        return cache.read(im->pixels,im->width,im->height,hx,im->yhot,name);
+    };
+    Shape arrow=read(im->xhot,nullptr);
+    assert(arrow.styled && !arrow.textMix);
+    assert(read(im->xhot,"text").textMix==1);
+    assert(read(im->xhot+1,nullptr).x==arrow.x-1);
+    im->pixels[0]^=0xff000000;
+    assert(read(im->xhot,nullptr).at(-im->xhot,-im->yhot).pixel==im->pixels[0]);
+    im->pixels[0]^=0xff000000;
+    assert(read(im->xhot,nullptr).at(-im->xhot,-im->yhot).pixel==im->pixels[0]);
+    XcursorImageDestroy(im);
+
+    Renderer renderer;
+    Trails t;
+    t.solid={{},{-270,250}};
+    t.white={{},{300,-320},{540,-490}};
+    for(float mix:{0.f,.45f,1.f}) {
+        t.whiteMix=mix;
+        renderer.renderTrails(arrow,t,[&](Bounds box,int,int) {
+            std::vector<Pixel> staged(side*side);
+            renderer.uploadBands(box,[&](Bounds b) {
+                assert(b.x0>=box.x0 && b.y0>=box.y0 && b.x1<=box.x1 && b.y1<=box.y1);
+                for(int y=b.y0;y<b.y1;++y)
+                    std::copy_n(&renderer.pixels[y*side+b.x0],b.width(),&staged[y*side+b.x0]);
+            });
+            assert(staged==renderer.pixels);
+        });
+        renderer.draw(arrow,{});
+        for(int y=0;y<side;++y) for(int x=0;x<side;++x)
+            assert(renderer.pixels[y*side+x]==arrow.at(x-origin,y-origin).pixel);
+    }
+}
+
 static void test() {
+    testReuse();
     testPupilMotion();
     testOverviewEye();
     testRoundedHead();
