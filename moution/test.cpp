@@ -754,6 +754,20 @@ static void test() {
     for(int y=160;y<255;++y) for(int x=160;x<255;++x)
         local.gray[y*n+x]=page.gray[(y-10)*n+x];
     assert(local.displacement(page,{0,1}).length()==0);
+    // Even isolated one-pixel steps should visibly tilt the cursor.
+    Scroll slowScroll;
+    for(int t:{0,300,600}) {
+        Point step=t==300 ? Point{-1,0} : Point{0,1};
+        slowScroll.push(step*(1.f/Scroll::pixelsPerUnit),t);
+        assert(slowScroll.at(t).length()==0);
+        assert(slowScroll.at(t+72).dot(step)>=.35f);
+        assert((slowScroll.blurOffset(t+72)-step*(14.f/76)).length()<.0001f);
+        assert(slowScroll.at(t+196).length()==0 && !slowScroll.active());
+    }
+    Scroll cancelled;
+    cancelled.push({0,1.f/Scroll::pixelsPerUnit},0);
+    cancelled.push({0,-1.f/Scroll::pixelsPerUnit},0);
+    assert(cancelled.at(72).length()==0);
     Scroll scroll;
     scroll.push({0,-1},0);
     assert(scroll.at(0).length()==0 && scroll.active());

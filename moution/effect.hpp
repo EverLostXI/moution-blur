@@ -292,7 +292,10 @@ class Scroll {
     static Point target(Point travel) {
         float n=travel.length();
         if(n<.0001f) return {};
-        return travel*(.72f*ease(n/.42f)/n);
+        // One observed pixel earns half tilt. Ease below it so nearly
+        // cancelling reports cannot amplify floating-point residue.
+        float tilt=.36f*(ease(n*pixelsPerUnit)+ease(n/.42f));
+        return travel*(tilt/n);
     }
 public:
     static constexpr float pixelsPerUnit=28.f;
