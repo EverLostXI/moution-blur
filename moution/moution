@@ -23,6 +23,8 @@ class Moution(Gtk.Application):
         self.window = None
         self.worker = None
         self.update_id = 0
+        self.retry_delay = 1
+        self.retry_at = 0
 
     def do_command_line(self, command):
         args = command.get_arguments()[1:]
@@ -185,7 +187,7 @@ class Moution(Gtk.Application):
                 self.worker.stdin.write(values.encode())
                 self.worker.stdin.flush()
             except OSError:
-                self.fail()
+                self.retry()
         return False
 
     def change(self, *_):
@@ -195,28 +197,46 @@ class Moution(Gtk.Application):
         self.toggle_item.set_label("暂停效果" if on else "启用效果")
         self.icon.set_tooltip_text("moution · " + ("已开启" if on else "已暂停"))
         if on:
-            try:
-                self.worker = subprocess.Popen([ROOT / "overlay", "--managed"], bufsize=0,
-                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                os.set_blocking(self.worker.stdout.fileno(), False)
-                self.last_beat = time.monotonic()
-                self.configure()
-            except FileNotFoundError:
-                self.fail("请先在应用目录中运行 ./build")
-            except OSError:
-                self.fail()
+            self.retry_delay = 1
+            self.start_worker()
 
-    def fail(self, message="效果已停止，请检查 X11 桌面合成是否开启"):
-        self.enabled.set_active(False)
-        self.status.set_text(message)
+    def start_worker(self):
+        try:
+            self.worker = subprocess.Popen([ROOT / "overlay", "--managed"], bufsize=0,
+                                           stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            os.set_blocking(self.worker.stdout.fileno(), False)
+            self.last_beat = time.monotonic()
+            self.configure()
+        except FileNotFoundError:
+            self.enabled.set_active(False)
+            self.status.set_text("请先在应用目录中运行 ./build")
+        except OSError:
+            self.retry()
+
+    def retry(self):
+        self.stop_worker()
+        self.retry_at = time.monotonic() + self.retry_delay
+        self.retry_delay = min(8, self.retry_delay * 2)
+        self.status.set_text("效果暂时不可用，正在自动重试…")
+        self.icon.set_tooltip_text("moution · 正在自动重试")
 
     def check(self):
         if self.worker:
-            if self.worker.stdout.read(256):
-                self.last_beat = time.monotonic()
+            try:
+                beat = self.worker.stdout.read(256)
+            except OSError:
+                self.retry()
+                return True
+            now = time.monotonic()
+            if self.worker.poll() is not None or (not beat and now - self.last_beat > 2):
+                self.retry()
+            elif beat:
+                self.last_beat = now
+                self.retry_delay = 1
                 self.status.set_text("已开启，移动鼠标即可查看效果")
-            if self.worker.poll() is not None or time.monotonic() - self.last_beat > 2:
-                self.fail()
+                self.icon.set_tooltip_text("moution · 已开启")
+        elif self.enabled.get_active() and time.monotonic() >= self.retry_at:
+            self.start_worker()
         return True
 
     def stop_worker(self):

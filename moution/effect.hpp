@@ -14,6 +14,16 @@ using Pixel = uint32_t; // XFixes and the ARGB visual both use premultiplied ARG
 constexpr int maxSprite = 96, origin = 384, side = 2 * origin;
 inline float unit(float x) { return std::clamp(x, 0.f, 1.f); }
 inline float ease(float x) { x = unit(x); return x*x*(3-2*x); }
+// A close contact shadow and a wider, downward falloff. Keep both offsets
+// in screen space even when the eye stretches or changes direction.
+constexpr float eyeShadowRadius=3.8f, eyeShadowOffset=1.3f;
+constexpr float eyeShadowReach=eyeShadowRadius+eyeShadowOffset;
+inline float eyeShadow(float distance,float inwardY,float scale) {
+    float d=distance/scale;
+    float contact=.30f*ease(.5f+(d-.25f*inwardY)/4.5f);
+    float soft=.42f*ease(.5f+(d-eyeShadowOffset*inwardY)/(2*eyeShadowRadius));
+    return contact+(1-contact)*soft;
+}
 template<class T> T mix(T a, T b, float t) { return a + (b-a)*t; }
 
 struct Point {
@@ -46,8 +56,13 @@ struct Shape {
     std::vector<Cell> grid;
     Point center, extent;
     Color color;
-    float scale=1;
-    bool visible=false, styled=false, textCursor=false;
+    float scale=1, canvasScale=1;
+    float eyeTrail=0;
+    Point eyeLag;
+    bool preserveFace=false;
+    float discMix=0; // Transition from a fitted shoulder to an exact circular sweep.
+    float textMix=0, trailOpacity=1;
+    bool visible=false, styled=false;
     std::string name;
     const Cell& at(int px, int py) const {
         static const Cell outside;
@@ -150,6 +165,8 @@ struct Shape {
             s.extent={float(right-left+1),float(bottom-top+1)};
             s.center={(left+right)*.5f-hx,(top+bottom)*.5f-hy};
             s.scale=std::clamp(std::max(s.extent.x,s.extent.y)/28.f,.5f,2.5f);
+            // Icons in a theme share a canvas even when the artwork varies.
+            s.canvasScale=std::clamp(std::max(width,height)/32.f,.5f,2.5f);
         }
         // Sample the dominant interior colour, including Bibata's coloured
         // corner triangles. Never recolour an arbitrary custom cursor.
@@ -177,7 +194,27 @@ struct Shape {
             s.grid[(j+pad)*s.w+i+pad]={v,ink-.5f,a/255-.5f,accent};
         }
         if(!s.styled) return s;
-        s.textCursor=s.isTextCursor();
+        // Flood from the padding through non-ink pixels. Enclosed white
+        // belongs to the artwork (e.g. a lens), not the joinable rim.
+        std::vector<bool> outside(s.grid.size());
+        std::vector<int> pending{0};
+        outside[0]=true;
+        while(!pending.empty()) {
+            int k=pending.back();
+            pending.pop_back();
+            for(int next : {k-1,k+1,k-s.w,k+s.w}) {
+                if(next<0 || next>=s.w*s.h || outside[next] || s.grid[next].ink>-.2f) continue;
+                outside[next]=true;
+                pending.push_back(next);
+            }
+        }
+        for(int k=0;k<s.w*s.h;++k) {
+            if(!outside[k] && s.grid[k].outer>.4f && s.grid[k].ink<-.4f) {
+                s.preserveFace=true;
+                break;
+            }
+        }
+        s.textMix=s.isTextCursor() ? 1.f : 0.f;
         s.distance(&Cell::ink);
         s.distance(&Cell::outer);
         s.styled=std::any_of(s.grid.begin(),s.grid.end(),[](const Cell& c){ return c.ink>0; });
@@ -187,11 +224,17 @@ struct Shape {
     Cell sample(Point p) const {
         int i=std::floor(p.x),j=std::floor(p.y);
         float u=p.x-i,v=p.y-j;
-        auto interp=[&](float Cell::*f) {
-            return mix(mix(at(i,j).*f,at(i+1,j).*f,u),
-                       mix(at(i,j+1).*f,at(i+1,j+1).*f,u),v);
+        auto interpolate=[&](const Cell& a,const Cell& b,const Cell& c,const Cell& d) {
+            auto channel=[&](float Cell::*f) {
+                return mix(mix(a.*f,b.*f,u),mix(c.*f,d.*f,u),v);
+            };
+            return Cell{0,channel(&Cell::ink),channel(&Cell::outer),channel(&Cell::accent)};
         };
-        return {0,interp(&Cell::ink),interp(&Cell::outer),interp(&Cell::accent)};
+        if(i>=x && i+1<x+w && j>=y && j+1<y+h) {
+            const Cell* row=&grid[(j-y)*w+i-x];
+            return interpolate(row[0],row[1],row[w],row[w+1]);
+        }
+        return interpolate(at(i,j),at(i+1,j),at(i,j+1),at(i+1,j+1));
     }
 };
 
@@ -202,9 +245,12 @@ inline Shape morph(const Shape& a,const Shape& b,float t) {
     if(t>=1) return b;
     Shape m;
     m.visible=m.styled=true;
+    m.preserveFace=a.preserveFace || b.preserveFace;
+    m.textMix=mix(a.textMix,b.textMix,t);
     m.extent=mix(a.extent,b.extent,t);
     m.center=mix(a.center,b.center,t);
     m.scale=mix(a.scale,b.scale,t);
+    m.canvasScale=mix(a.canvasScale,b.canvasScale,t);
     m.color={mix(a.color.r,b.color.r,t),mix(a.color.g,b.color.g,t),mix(a.color.b,b.color.b,t)};
     m.x=std::floor(m.center.x-m.extent.x*.5f)-5;
     m.y=std::floor(m.center.y-m.extent.y*.5f)-5;
@@ -227,6 +273,7 @@ inline Shape morph(const Shape& a,const Shape& b,float t) {
 }
 
 inline Pixel blend(Pixel a,Pixel b,float t) {
+    if(a==b) return a;
     if(t>=1) return b;
     Pixel result=0;
     for(int shift=0;shift<32;shift+=8) {
@@ -236,13 +283,283 @@ inline Pixel blend(Pixel a,Pixel b,float t) {
     return result;
 }
 
+// Limit recent travel before smoothing. A burst can reach the same
+// plateau as ordinary browsing, but cannot shorten the easing time.
+class Scroll {
+    struct Push { double time; Point delta; };
+    std::deque<Push> pushes;
+    static constexpr double window=76, ramp=72, exposure=48;
+    static Point target(Point travel) {
+        float n=travel.length();
+        if(n<.0001f) return {};
+        return travel*(.72f*ease(n/.42f)/n);
+    }
+public:
+    static constexpr float pixelsPerUnit=28.f;
+    void push(Point delta,double now) {
+        if(!delta.x && !delta.y) return;
+        if(!pushes.empty() && now-pushes.back().time<2)
+            pushes.back().delta=pushes.back().delta+delta;
+        else pushes.push_back({now,delta});
+    }
+    Point sample(double now) const {
+        // Integrate the capped target over a smooth time kernel. Each
+        // report enters and leaves the window once, independently of FPS.
+        Point travel,result;
+        size_t first=0,last=0;
+        float remaining=1;
+        while(first<pushes.size()) {
+            double expiry=pushes[first].time+window;
+            bool enter=last<pushes.size() && pushes[last].time<=expiry;
+            double time=enter ? pushes[last].time : expiry;
+            if(time>=now) break;
+            float weight=ease((now-time)/ramp);
+            if(weight<remaining) result=result+target(travel)*(remaining-weight);
+            remaining=weight;
+            if(enter) travel=travel+pushes[last++].delta;
+            else travel=travel-pushes[first++].delta;
+        }
+        return result+target(travel)*remaining;
+    }
+    // Integrate actual page pixels over the same smoothing kernel, without
+    // passing through the tilt limiter. Project 14 ms of travel at this speed.
+    Point blurOffset(double now) const {
+        Point pixels;
+        for(auto p:pushes) {
+            double age=now-p.time;
+            float weight=ease(age/ramp)-ease((age-window)/ramp);
+            pixels=pixels+p.delta*(pixelsPerUnit*weight);
+        }
+        return pixels*(14.f/window);
+    }
+    Point at(double now) {
+        while(!pushes.empty() && now-pushes.front().time>=window+ramp+exposure)
+            pushes.pop_front();
+        return sample(now);
+    }
+    bool active() const { return !pushes.empty(); }
+};
+
+inline Pixel samplePixel(const Shape& s,Point p) {
+    int x=std::floor(p.x),y=std::floor(p.y);
+    if(x<s.x-1 || y<s.y-1 || x>=s.x+s.w || y>=s.y+s.h) return 0;
+    if(x>=s.x && x+1<s.x+s.w && y>=s.y && y+1<s.y+s.h) {
+        const Cell* a=&s.grid[(y-s.y)*s.w+x-s.x];
+        return blend(blend(a[0].pixel,a[1].pixel,p.x-x),
+                     blend(a[s.w].pixel,a[s.w+1].pixel,p.x-x),p.y-y);
+    }
+    auto row=[&](int r) { return blend(s.at(x,r).pixel,s.at(x+1,r).pixel,p.x-x); };
+    return blend(row(y),row(y+1),p.y-y);
+}
+
+inline Shape scrolledShape(const Shape& s,Point motion,bool pixelsOnly=false) {
+    float amount=motion.length();
+    if(amount<.001f) return s;
+    Point axis=motion*(1/amount);
+    float angle=.55f*std::min(amount,1.f);
+    float cs=std::cos(angle);
+    float camera=std::max(1.3f*std::max(s.extent.x,s.extent.y),1.5f*s.center.length());
+    float depth=std::sin(angle)/camera;
+
+    // Tilt a flat sprite about its centre. The edge in the direction
+    // of page travel comes closer, so its projected width increases.
+    auto project=[&](Point p) {
+        float t=p.dot(axis);
+        return (p+axis*((cs-1)*t))*(1/(1-depth*t));
+    };
+    // Translate the projected plane so the click point stays at (0,0).
+    Point anchor=project(s.center*(-1));
+    Point lo{},hi{};
+    for(float x:{-.5f,.5f}) for(float y:{-.5f,.5f}) {
+        Point corner=project({x*s.extent.x,y*s.extent.y});
+        lo={std::min(lo.x,corner.x),std::min(lo.y,corner.y)};
+        hi={std::max(hi.x,corner.x),std::max(hi.y,corner.y)};
+    }
+    Shape out=s;
+    out.discMix=0; // A tilted disc needs the projected outline again.
+    out.center=(lo+hi)*.5f-anchor;
+    out.extent=hi-lo;
+    int pad=int(std::ceil(6*s.scale))+2;
+    out.x=int(std::floor(lo.x-anchor.x))-pad;
+    out.y=int(std::floor(lo.y-anchor.y))-pad;
+    out.w=int(std::ceil(hi.x-anchor.x))+pad-out.x+1;
+    out.h=int(std::ceil(hi.y-anchor.y))+pad-out.y+1;
+    out.grid.assign(out.w*out.h,Cell{});
+    for(int j=0;j<out.h;++j) for(int i=0;i<out.w;++i) {
+        // Inverse perspective sampling keeps the plane free of gaps.
+        Point q=Point{float(out.x+i),float(out.y+j)}+anchor;
+        float t=q.dot(axis),denom=cs+depth*t;
+        if(denom<=.01f) continue;
+        Point p=s.center+(q*cs+axis*((1-cs)*t))*(1/denom);
+        Cell& c=out.grid[j*out.w+i];
+        // Prior exposures contribute colour only. Their distance fields are
+        // never used for hit geometry or the movement trail.
+        if(!pixelsOnly) c=s.sample(p);
+        // Interpolate native premultiplied colours, including white artwork.
+        c.pixel=samplePixel(s,p);
+    }
+    return out;
+}
+
+struct ExposurePixel {
+    float a=0,r=0,g=0,b=0;
+    void add(Pixel p,float w) {
+        a+=(p>>24)*w;
+        r+=((p>>16)&255)*w;
+        g+=((p>>8)&255)*w;
+        b+=(p&255)*w;
+    }
+};
+
+inline void expose(std::vector<ExposurePixel>& layers,const Shape& head,
+                   const Shape& echo,Point offset,float weight) {
+    int x=std::floor(offset.x),y=std::floor(offset.y);
+    float u=offset.x-x,v=offset.y-y;
+    float tl=weight*(1-u)*(1-v),tr=weight*u*(1-v);
+    float bl=weight*(1-u)*v,br=weight*u*v;
+    int left=echo.x+x-head.x,top=echo.y+y-head.y;
+    for(int j=std::max(0,-top);j<std::min(echo.h,head.h-top-1);++j)
+        for(int i=std::max(0,-left);i<std::min(echo.w,head.w-left-1);++i) {
+            Pixel p=echo.grid[j*echo.w+i].pixel;
+            if(!p) continue;
+            ExposurePixel* dst=&layers[(top+j)*head.w+left+i];
+            dst[0].add(p,tl);
+            dst[1].add(p,tr);
+            dst[head.w].add(p,bl);
+            dst[head.w+1].add(p,br);
+        }
+}
+
+// Keep the current silhouette sharp. Earlier tilts contribute only colour
+// behind it, never geometry for the mouse movement trail.
+inline Shape scrollFrame(const Shape& glyph,Point motion,const Scroll& scroll,double now,float visibility=1) {
+    Shape sharp=scrolledShape(glyph,motion);
+    Point travel=scroll.blurOffset(now)*visibility;
+    float distance=travel.length();
+    if(distance<.05f) return sharp;
+
+    // Grow only the colour canvas in the direction of travel. The outline
+    // and the bounds used for the ordinary pointer trail stay unchanged.
+    Shape head=sharp;
+    int dx=std::ceil(std::abs(travel.x)),dy=std::ceil(std::abs(travel.y));
+    if(travel.x<0) head.x-=dx;
+    if(travel.y<0) head.y-=dy;
+    head.w+=dx; head.h+=dy;
+    head.grid.assign(head.w*head.h,Cell{});
+    for(int j=0;j<sharp.h;++j)
+        std::copy_n(sharp.grid.begin()+j*sharp.w,sharp.w,
+                    head.grid.begin()+(j+sharp.y-head.y)*head.w+sharp.x-head.x);
+
+    // Integrate in floating point so weak samples survive on long sweeps.
+    // Each interval grows from zero weight instead of redistributing all
+    // the existing samples when the blur crosses a pixel boundary.
+    std::vector<ExposurePixel> layers(head.grid.size());
+    float strength=distance/(distance+1.f);
+    for(int step=0;step<6;++step) {
+        Point past=scroll.sample(now-8*step-4)*visibility;
+        float change=(past-motion).length();
+        if(change>.42f) past=motion+(past-motion)*(.42f/change);
+        Shape previous;
+        if(change>.005f) previous=scrolledShape(glyph,past,true);
+        const Shape& echo=previous.grid.empty() ? sharp : previous;
+
+        // Distribute each nontransparent source pixel bilinearly. This
+        // avoids scanning the enlarged canvas for every exposure sample.
+        for(float start=0;start<distance/6;start+=1) {
+            float span=std::min(1.f,distance/6-start);
+            float t=step/6.f+(start+.5f*span)/distance;
+            float weight=(1.85f-1.45f*ease(t))*strength*span/(255*distance);
+            Point offset=travel*t;
+            expose(layers,head,echo,offset,weight);
+        }
+    }
+
+    // Match visible opacity across silhouettes. A narrow I-beam exposes
+    // less blur than a palm. Measure only what the foreground leaves visible.
+    float energy=0;
+    for(size_t i=0;i<layers.size();++i) {
+        auto& layer=layers[i];
+        if(!layer.a || (head.grid[i].pixel>>24)==255) continue;
+        float visible=1-(head.grid[i].pixel>>24)/255.f;
+        float alpha=visible*(-std::expm1(-layer.a));
+        energy+=alpha*alpha;
+    }
+    // Reference is a 32 px cursor canvas. A long exposure spreads a finite
+    // silhouette over more pixels, so the reference also fades with speed.
+    float relative=distance/(38*glyph.canvasScale);
+    float reference=4.6f*glyph.canvasScale*distance*strength*strength/(1+relative*relative);
+    float gain=std::clamp(std::sqrt(reference/std::max(energy,.001f)),.8f,1.45f);
+    for(size_t i=0;i<layers.size();++i) {
+        const auto& layer=layers[i];
+        Pixel& front=head.grid[i].pixel;
+        if(!layer.a || (front>>24)==255) continue;
+        float alpha=-std::expm1(-layer.a*gain);
+        // Roll off only dense overlaps so a thin glyph never leaves a
+        // second, nearly opaque pointer behind it.
+        if(alpha>.60f) alpha=.60f+.10f*(-std::expm1(-10*(alpha-.60f)));
+        float factor=(255-(front>>24))*alpha/layer.a;
+        auto channel=[&](float c){return Pixel(c*factor+.5f);};
+        front+=(channel(layer.a)<<24)|(channel(layer.r)<<16)|(channel(layer.g)<<8)|channel(layer.b);
+    }
+    if(head.x<=0 && head.y<=0 && -head.x<head.w && -head.y<head.h)
+        head.grid[-head.y*head.w-head.x].pixel=sharp.at(0,0).pixel;
+    return head;
+}
+
 struct ClickPose {
     float press=0, light=0;
     bool visible() const { return press!=0 || light!=0; }
 };
 
+// The secondary button has its own clock so a menu click can overlap the
+// last part of the swing without restarting or holding the primary press.
+class RightClick {
+    static constexpr double attack=68, settle=166, rebound=92, echo=170, end=246;
+    bool held=false, started=false;
+    double since=0, up=0, lift=0;
+    float initial=0;
+    float lean(double age) const {
+        float from=initial;
+        if(lift>0) {
+            from=mix(initial,.28f,ease(age/lift));
+            if(age<lift) return from;
+            age-=lift;
+        }
+        if(age<attack) return mix(from,1.f,ease(age/attack));
+        return mix(1.f,.54f,ease((age-attack)/(settle-attack)));
+    }
+public:
+    float at(double now) const {
+        if(!started) return 0;
+        if(held || now<up) return lean(now-since);
+        double age=now-up;
+        if(age>=end) return 0;
+        float peak=lean(up-since);
+        if(age<rebound) return peak*mix(1.f,-.40f,ease(age/rebound));
+        if(age<echo) return peak*mix(-.40f,.12f,ease((age-rebound)/(echo-rebound)));
+        return peak*.12f*(1-ease((age-echo)/(end-echo)));
+    }
+    bool active(double now) const {
+        return started && now<(held ? since+lift+settle : up+end);
+    }
+    void button(bool down,double now) {
+        if(down==held) return;
+        if(down) {
+            initial=at(now);
+            lift=initial>.5f ? 32 : 0;
+            started=true;
+            since=now;
+        } else {
+            // Even a one-report tap gets a complete wind-up.
+            up=std::max(now,since+lift+attack);
+        }
+        held=down;
+    }
+};
+
 // All times are relative to the input report, independent of frame rate.
 class Click {
+    RightClick right;
     unsigned held=0;
     int previous=0;
     double since=0, released=0, lift=0;
@@ -250,6 +567,7 @@ class Click {
     float peak=0;
     static constexpr double attack=48, settle=144, release=184;
 public:
+    float swing(double now) const { return right.at(now); }
     ClickPose at(double now) const {
         if(!peak) return {};
         double age=now-since;
@@ -278,11 +596,16 @@ public:
         return {peak*spring,lightAt(up)*(1-ease(elapsed/98))};
     }
     bool active(double now) const {
-        return peak && now<(held ? since+lift+settle :
-                            std::max(released,since+lift+attack)+release);
+        return right.active(now) || (peak && now<(held ? since+lift+settle :
+                            std::max(released,since+lift+attack)+release));
+    }
+    void releaseAll(double now) {
+        right.button(false,now);
+        if(held) { held=0; released=now; }
     }
     void button(int id,bool down,double now) {
-        if(id<1 || id>3) return;
+        if(id==3) return right.button(down,now);
+        if(id<1 || id>2) return;
         unsigned bit=1u<<id;
         if(down) {
             if(held&bit) return;
@@ -299,6 +622,39 @@ public:
         }
     }
 };
+
+// Pivot at the actual hotspot. Let the body squash a little as it tilts
+// upright and stretch on the backswing, keeping its area constant.
+inline Shape swungShape(const Shape& s,float swing) {
+    if(!swing) return s;
+    float cs=std::cos(.29f*swing),sn=std::sin(.29f*swing);
+    float width=1+.065f*swing*(1-s.discMix);
+    Shape out=s;
+    Point u={cs*width,sn*width},v={-sn/width,cs/width};
+    out.center=u*s.center.x+v*s.center.y;
+    Point span={std::abs(u.x)*s.extent.x+std::abs(v.x)*s.extent.y,
+                std::abs(u.y)*s.extent.x+std::abs(v.y)*s.extent.y};
+    out.extent=mix(span,s.extent,s.discMix);
+    // A rotated tail or fingertip can extend past the original sprite.
+    int pad=int(std::ceil(4*s.scale))+2;
+    out.x=int(std::floor(out.center.x-span.x*.5f))-pad;
+    out.y=int(std::floor(out.center.y-span.y*.5f))-pad;
+    out.w=int(std::ceil(out.center.x+span.x*.5f))+pad+1-out.x;
+    out.h=int(std::ceil(out.center.y+span.y*.5f))+pad+1-out.y;
+    out.grid.resize(out.w*out.h);
+    float crisp=ease(std::abs(swing)*8);
+    for(int j=0;j<out.h;++j) for(int i=0;i<out.w;++i) {
+        int x=out.x+i,y=out.y+j;
+        Point p={v.y*x-v.x*y,u.x*y-u.y*x};
+        Cell& c=out.grid[j*out.w+i];
+        c=s.sample(p);
+        Pixel native=samplePixel(s,p);
+        // Preserve enclosed artwork, shadows and the exact contact pixel.
+        if(s.preserveFace || (!x && !y) || c.outer<=-1.5f) c.pixel=native;
+        else c.pixel=blend(native,paint(s.color,c.ink,c.outer,c.accent),crisp*ease(c.outer+1.5f));
+    }
+    return out;
+}
 
 // Scale around the click hotspot so pressing never shifts the pointer tip.
 inline Shape pressedShape(const Shape& s,ClickPose pose) {
@@ -326,20 +682,33 @@ inline Shape pressedShape(const Shape& s,ClickPose pose) {
 class Transition {
     Shape start, goal, frame;
     double since=0, duration=0;
-public:
-    // The interpolated frame has no X11 name. Follow the target from the
-    // first frame on entry and keep the outgoing I-beam white until it fades.
-    bool whiteOnly(double now) const {
-        return goal.textCursor || (active(now) && start.textCursor);
+    static bool same(const Shape& a,const Shape& b) {
+        return a.x==b.x && a.y==b.y && a.w==b.w && a.h==b.h && a.textMix==b.textMix &&
+               std::equal(a.grid.begin(),a.grid.end(),b.grid.begin(),
+                          [](Cell l,Cell r){return l.pixel==r.pixel;});
     }
+public:
     bool active(double now) const { return duration>0 && now<since+duration; }
-    // Finish a transition permanently so a partial glyph cannot reappear
-    // when the pointer slows down after crossing several controls.
     void finish() { duration=0; }
+    // Retain the current pose, even when a flick speeds up the morph.
+    void hurry(double now) {
+        if(!active(now) || duration<=52) return;
+        since=now-(now-since)*52/duration;
+        duration=52;
+    }
     const Shape& at(double now) {
         if(!active(now)) return goal;
         frame=morph(start,goal,ease((now-since)/duration));
         return frame;
+    }
+    // The desktop under the pointer may have changed while the overview
+    // owned the cursor. Resume from the actual last shape of the transition.
+    void resumeFrom(const Shape& shown,double now,double ms) {
+        if(!goal.styled || !shown.styled) return;
+        Shape target=std::move(goal);
+        goal=shown;
+        finish();
+        set(std::move(target),now,ms);
     }
     void set(Shape next, double now, double ms) {
         // An animated native spinner has many frames of the same cursor.
@@ -347,9 +716,14 @@ public:
         bool animated=next.name=="watch" || next.name=="wait" ||
                       next.name=="progress" || next.name=="left_ptr_watch";
         if(goal.styled && next.styled && !animated && ms>0) {
-            if(next.x==goal.x && next.y==goal.y && next.w==goal.w && next.h==goal.h &&
-               std::equal(next.grid.begin(),next.grid.end(),goal.grid.begin(),
-                          [](Cell a,Cell b){return a.pixel==b.pixel;})) return;
+            if(same(next,goal)) return;
+            if(active(now) && same(next,start)) {
+                // Retrace the same two distance fields when crossing back.
+                // Repeatedly resampling an intermediate glyph erodes thin stems.
+                std::swap(start,goal);
+                since=now-(duration-(now-since));
+                return;
+            }
             start=at(now); // retarget from the displayed geometry, even mid-morph
             duration=ms;
         } else duration=0;
@@ -359,7 +733,9 @@ public:
 };
 
 class History {
+public:
     struct Sample { Point p; double t; };
+private:
     std::deque<Sample> samples;
     double observed=0;
 public:
@@ -383,6 +759,26 @@ public:
         samples.push_back({p,now});
         while(samples.size()>2 && samples[1].t<now-180) samples.pop_front();
     }
+    // Motion history is supplemental. Validate each batch against the
+    // two live pointer queries before it can bend a trail or reset a stroke.
+    void pushFrame(Point current,double now,const std::vector<Sample>& reports) {
+        if(!reports.empty() && !samples.empty() && now-observed<=180) {
+            Point start=samples.back().p;
+            // Allow real corners between queries, with extra room if a
+            // frame was delayed. A long straight flick has no speed limit.
+            float slack=std::clamp(float(now-observed)*4,24.f,96.f);
+            auto within=[slack](float p,float a,float b) {
+                return p>=std::min(a,b)-slack && p<=std::max(a,b)+slack;
+            };
+            for(auto sample:reports) {
+                if(sample.t<observed || sample.t>now) continue;
+                if(!within(sample.p.x,start.x,current.x) ||
+                   !within(sample.p.y,start.y,current.y)) continue;
+                push(sample.p,sample.t);
+            }
+        }
+        push(current,now);
+    }
     bool active(double now, double ms) const {
         return ms>0 && samples.size()>1 && now<samples.back().t+ms;
     }
@@ -394,6 +790,26 @@ public:
             if(distance>=20) return true;
         }
         return false;
+    }
+    // Measure speed over a fixed interval, independent of the tail slider.
+    // Arc length keeps the nose round through a fast turn or reversal.
+    float roundness(double now,double ms) const {
+        if(!active(now,ms)) return 0;
+        constexpr double window=32;
+        double last=samples.back().t, grace=std::min(8.,ms*.2), duration=std::min(ms,40.);
+        float release=ease((duration-(now-last))/(duration-grace));
+        if(!release) return 0;
+        float travel=0;
+        for(size_t i=samples.size()-1;i>0;--i) {
+            const auto& a=samples[i];
+            const auto& b=samples[i-1];
+            double span=a.t-b.t;
+            float part=span>0 ? unit((a.t-last+window)/span) : 1;
+            travel+=(a.p-b.p).length()*part;
+            if(b.t<=last-window) break;
+        }
+        constexpr float start=.28f, full=1.5f; // px/ms
+        return release*ease((travel/float(window)-start)/(full-start));
     }
     // Keep the real, accelerated pointer path. Clip inside the oldest
     // segment so the cap retracts continuously even with slow input reports.
@@ -414,13 +830,14 @@ public:
 
     // Trim from the oldest end by arc length. Keep the hotspot and every
     // intervening turn fixed as the trail grows out of slow motion.
-    std::vector<Point> trailPath(double now, double ms, float scale, bool solid=true) const {
+    std::vector<Point> trailPath(double now, double ms, float scale, bool anchorLatest=true) const {
         if(!active(now,ms)) return {};
         // Retract the last stroke by distance, independent of whether its
         // motion arrived in one report or was spread over the full window.
         double last=samples.back().t;
-        // The white gradient never includes samples older than its time window.
-        auto points=path(solid ? last : now,ms);
+        // Anchor both transitioning styles to the same report. Otherwise
+        // the white layer shortens between reports while the solid one holds.
+        auto points=path(anchorLatest ? last : now,ms);
         float length=0;
         for(size_t i=1;i<points.size();++i)
             length+=(points[i]-points[i-1]).length();
@@ -451,6 +868,80 @@ public:
     }
 };
 
+// The solid and white trails can have different lifetimes, lengths and
+// clipping rules. Sample both from the same history during a transition.
+struct Trails {
+    std::vector<Point> solid,white;
+    float whiteMix=0,roundness=0;
+    bool active() const { return !solid.empty() || !white.empty(); }
+
+    static Trails desktop(const Shape& head,const History& history,double now,
+                          float solidAmount,double solidMs,double whiteMs) {
+        Trails t;
+        t.whiteMix=1-solidAmount*(1-head.textMix);
+        if(head.trailOpacity>0) {
+            if(t.whiteMix<1) t.solid=history.trailPath(now,solidMs,head.scale);
+            if(!t.solid.empty())
+                t.roundness=history.roundness(now,solidMs)*(1-t.whiteMix)*head.trailOpacity;
+            if(t.whiteMix>0) {
+                if(t.whiteMix<1 && whiteMs==solidMs) t.white=t.solid;
+                else t.white=history.trailPath(now,whiteMs,head.scale);
+            }
+        }
+        return t;
+    }
+};
+
+// Round the leading edge first. Use a short tangent from the same path as
+// the sweep, so individual mouse reports cannot turn the nose independently.
+inline Shape roundedHead(const Shape& s,const Trails& trails) {
+    Point front;
+    float reach=10*s.scale, remaining=reach;
+    for(size_t i=1;i<trails.solid.size() && remaining>0;++i) {
+        Point delta=trails.solid[i-1]-trails.solid[i];
+        float d=delta.length();
+        if(d>0) front=front+delta*std::min(1.f,remaining/d);
+        remaining-=d;
+    }
+    float t=trails.roundness*ease((reach-remaining)/(6*s.scale));
+    if(t<=0) return s;
+    front=front*(1/std::max(reach,front.length()));
+    float radius=.435f*std::max(s.extent.x,s.extent.y);
+    float stroke=1.82f*s.scale;
+    Shape out=s;
+    out.discMix=ease((t-.6f)/.4f);
+    out.extent=mix(s.extent,Point{2*radius,2*radius},t);
+    int pad=int(std::ceil(radius))+2;
+    out.x=std::min(s.x,int(std::floor(s.center.x))-pad);
+    out.y=std::min(s.y,int(std::floor(s.center.y))-pad);
+    out.w=std::max(s.x+s.w,int(std::ceil(s.center.x))+pad+1)-out.x;
+    out.h=std::max(s.y+s.h,int(std::ceil(s.center.y))+pad+1)-out.y;
+    out.grid.resize(out.w*out.h);
+    for(int j=0;j<out.h;++j) for(int i=0;i<out.w;++i) {
+        int x=i+out.x,y=j+out.y;
+        Point p={x-s.center.x,y-s.center.y};
+        float edge=radius-p.length();
+        Cell& c=out.grid[j*out.w+i];
+        if(t==1 && !s.preserveFace) {
+            c={paint(s.color,edge-stroke,edge),edge-stroke,edge};
+            continue;
+        }
+        float bias=2*ease(.5f+.65f*p.dot(front)/radius)-1;
+        float weight=t+t*(1-t)*bias;
+        const Cell& src=s.at(x,y);
+        // Retain the white interior and marks of a magnifying glass.
+        float ink=s.preserveFace ? std::min(src.ink,edge-stroke) : edge-stroke;
+        c.outer=mix(src.outer,edge,weight);
+        c.ink=mix(src.ink,ink,weight);
+        c.accent=src.accent*(1-weight);
+        if(s.preserveFace && (src.pixel>>24)==255 && edge>=stroke+.5f)
+            c.pixel=src.pixel;
+        else
+            c.pixel=blend(src.pixel,paint(s.color,c.ink,c.outer,c.accent),ease(weight*4));
+    }
+    return out;
+}
+
 struct Bounds {
     int x0=side, y0=side, x1=0, y1=0;
     void include(int l,int t,int r,int b) {
@@ -464,6 +955,17 @@ struct Bounds {
 class Renderer {
     std::vector<float> field=std::vector<float>(side*side,-1000);
     Bounds previous;
+    std::vector<Pixel> solidTile;
+    // A diagonal stroke can cover only a small fraction of its bounding
+    // box. Keep the upload rectangle intact but composite touched rows only.
+    struct Span {
+        int begin,end;
+        void include(int l,int r) { begin=std::min(begin,l); end=std::max(end,r); }
+    };
+    std::array<Span,side> touched;
+    void touch(const Bounds& b) {
+        for(int y=b.y0;y<b.y1;++y) touched[y].include(b.x0,b.x1);
+    }
     // Equal spacing gives dense and sparse mouse reports the same weight.
     // Reflect across the endpoints to preserve both the hotspot and the cap.
     std::vector<Point> curve, scratch;
@@ -515,7 +1017,7 @@ class Renderer {
     struct Edge { Point p; float distance; };
     std::vector<Edge> outline;
     void join(const Shape& s,Section root,float stroke,float length,Bounds& box) {
-        float amount=ease((length/s.scale-12)/26);
+        float amount=ease((length/s.scale-12)/26)*(1-s.discMix);
         if(amount<=0 || outline.empty()) return;
         float reach=std::min(.3f*length,13*s.scale);
         Point end=curve[std::lround((curve.size()-1)*reach/length)]+root.shift;
@@ -536,16 +1038,34 @@ class Renderer {
         rect.include(std::floor(center.x+end.x-margin),std::floor(center.y+end.y-margin),
                      std::ceil(center.x+end.x+margin)+1,std::ceil(center.y+end.y+margin)+1);
         box.include(rect.x0,rect.y0,rect.x1,rect.y1);
+        touch(rect);
         for(int y=rect.y0;y<rect.y1;++y) for(int x=rect.x0;x<rect.x1;++x) {
             float& ink=field[y*side+x];
             if(ink>=.5f) continue;
             Point p={x-center.x,y-center.y};
             float d=1000;
-            for(auto plane:planes) d=std::min(d,plane.distance-plane.p.dot(p));
+            // The minimum can only decrease. Once outside the antialiased
+            // stroke, the remaining half-planes cannot add coverage.
+            for(auto plane:planes) {
+                d=std::min(d,plane.distance-plane.p.dot(p));
+                if(d<=-stroke-.5f) break;
+            }
             if(d<=-stroke-.5f) continue;
             float base=std::max(ink,s.at(x-origin,y-origin).ink);
             if(d>base) ink=mix(base,d,amount);
         }
+    }
+
+    // The rescaled stamps only use ink. Pack that channel once, with two
+    // outside samples on each side so a bilinear lookup can miss entirely.
+    std::vector<float> inkPlane;
+    struct Column { int index; float u,dx,limit; };
+    std::array<Column,side> columns;
+    void prepareInk(const Shape& s) {
+        const int stride=s.w+4;
+        inkPlane.assign(stride*(s.h+4),Cell{}.ink);
+        for(int y=0;y<s.h;++y) for(int x=0;x<s.w;++x)
+            inkPlane[(y+2)*stride+x+2]=s.grid[y*s.w+x].ink;
     }
 
     void stamp(const Shape& s, Section root, Point offset, float travel, float length,
@@ -563,6 +1083,11 @@ class Renderer {
         // Once the tangent join covers the root, retire the individual
         // stamps there. Their corners can poke through a straight edge.
         float inset=std::max(0.f,13*s.scale-travel)*ease((length/s.scale-34)/10);
+        if(s.discMix>0) {
+            roundness=mix(roundness,1.f,s.discMix);
+            radius=mix(radius,root.radius*nativeSize,(1-shapeMix)*s.discMix);
+            inset*=1-s.discMix;
+        }
         Point shift=root.shift*roundness;
         Point center=Point{origin,origin}+offset+s.center+shift;
         float margin=stroke+1;
@@ -572,22 +1097,46 @@ class Renderer {
         rect.include(std::floor(center.x-w),std::floor(center.y-h),
                      std::ceil(center.x+w)+1,std::ceil(center.y+h)+1);
         box.include(rect.x0,rect.y0,rect.x1,rect.y1);
+        touch(rect);
+        if(roundness==1) {
+            // Most long strokes consist entirely of circular sections.
+            for(int y=rect.y0;y<rect.y1;++y) {
+                float dy=y-center.y;
+                float* row=field.data()+y*side;
+                for(int x=rect.x0;x<rect.x1;++x) {
+                    float dx=x-center.x;
+                    float d=radius-std::sqrt(dx*dx+dy*dy);
+                    row[x]=row[x]>=.5f ? row[x] : std::max(row[x],d-inset);
+                }
+            }
+            return;
+        }
+        const float invSize=1/nativeSize;
+        const int stride=s.w+4;
+        for(int x=rect.x0;x<rect.x1;++x) {
+            float dx=x-center.x, local=shift.x+dx;
+            float px=s.center.x+local*invSize;
+            int i=std::floor(px);
+            columns[x]={std::clamp(i-s.x+2,0,s.w+2),px-i,dx,
+                        s.extent.x*.5f*nativeSize-std::abs(local)};
+        }
         for(int y=rect.y0;y<rect.y1;++y) {
-            float dy=y-center.y;
+            float dy=y-center.y, local=shift.y+dy;
+            float py=s.center.y+local*invSize;
+            int j=std::floor(py);
+            float v=py-j,limit=s.extent.y*.5f*nativeSize-std::abs(local);
+            auto row=inkPlane.data()+std::clamp(j-s.y+2,0,s.h+2)*stride;
             for(int x=rect.x0;x<rect.x1;++x) {
                 float& ink=field[y*side+x];
                 if(ink>=.5f) continue;
-                float dx=x-center.x;
-                float d=radius-std::sqrt(dx*dx+dy*dy);
-                if(roundness<1) {
-                    Point local=shift+Point{dx,dy};
-                    float native=s.sample(s.center+local*(1/nativeSize)).ink*nativeSize;
-                    // Beyond the source grid its constant outside value is
-                    // unreliable after scaling. Bound it by the scaled glyph.
-                    native=std::min({native,s.extent.x*.5f*nativeSize-std::abs(local.x),
-                                            s.extent.y*.5f*nativeSize-std::abs(local.y)});
-                    d=mix(native,d,roundness);
-                }
+                auto c=columns[x];
+                float d=radius-std::sqrt(c.dx*c.dx+dy*dy);
+                auto p=row+c.index;
+                float native=mix(mix(p[0],p[1],c.u),mix(p[stride],p[stride+1],c.u),v)*nativeSize;
+                // Beyond the source grid its constant outside value is
+                // unreliable after scaling. Bound it by the scaled glyph.
+                native=std::min({native,c.limit,limit});
+                d=mix(native,d,roundness);
                 ink=std::max(ink,d-inset);
             }
         }
@@ -597,7 +1146,6 @@ class Renderer {
     // Pack only the outer distance plane once per frame, then interpolate
     // contiguous rows instead of sampling three shape channels per pixel.
     std::vector<float> contour;
-    struct Span { int begin,end; };
     std::vector<Span> spans;
     void prepareFringe(const Shape& s) {
         contour.resize(s.grid.size());
@@ -608,10 +1156,7 @@ class Renderer {
             int k=j*s.w+i;
             contour[k]=s.grid[k].outer;
             if(contour[k]<=-.5f) continue;
-            for(int row=std::max(0,j-1);row<=j;++row) {
-                spans[row].begin=std::min(spans[row].begin,i-1);
-                spans[row].end=std::max(spans[row].end,i+1);
-            }
+            for(int row=std::max(0,j-1);row<=j;++row) spans[row].include(i-1,i+1);
         }
     }
     void fringe(const Shape& s,Point offset,float opacity,Bounds& box) {
@@ -628,6 +1173,7 @@ class Renderer {
             int start=std::max(rect.x0,x0+span.begin);
             int count=std::min(rect.x1,x0+span.end)-start;
             if(count<=0) continue;
+            touched[y].include(start,start+count);
             const float* row=contour.data()+(y-y0)*s.w+(start-x0);
             const float* below=row+s.w;
             float* dst=field.data()+y*side+start;
@@ -674,23 +1220,79 @@ class Renderer {
         int radius=std::lround(10*s.scale);
         smooth(radius);
         smooth(radius);
-        if(!solid) prepareFringe(s);
+        if(!solid && !s.eyeTrail) prepareFringe(s);
         return length;
+    }
+
+    // Sweep two soft masks along the same curve, starting inside the
+    // stretched eye. A maximum keeps overlapping samples and bends smooth.
+    float eyeSweep(const Shape& s,float length,Bounds& box,int tx,int ty) {
+        float scale=s.scale;
+        int steps=int(curve.size())-1;
+        // Anchor just inside the rear edge, biased toward the latest turn.
+        Point tangent=curve[std::min(steps,int(std::ceil(12*scale*steps/length)))];
+        Point anchor=s.center+s.eyeLag+tangent*(8*scale/std::max(12*scale,tangent.length()));
+        Point root=Point{float(origin-tx),float(origin-ty)}+anchor;
+        int stride=std::max(1,int(2.2f*scale*steps/length));
+        for(int j=0;j<steps;j+=stride) {
+            float t=float(j)/steps;
+            float opacity=1-ease((t-.1f)/.9f);
+            float radius=(10.f-8.f*ease(t))*scale;
+            float feather=.95f+(.35f+1.45f*t)*scale;
+            Point p=root+curve[j];
+            float r=radius+std::max(feather,eyeShadowReach*scale);
+            float inv=.5f/feather;
+            Bounds b;
+            b.include(std::floor(p.x-r),std::floor(p.y-r),std::ceil(p.x+r)+1,std::ceil(p.y+r)+1);
+            if(!b.width() || !b.height()) continue;
+            box.include(b.x0,b.y0,b.x1,b.y1);
+            touch(b);
+            // The two masks both reach zero at r. Evaluate contiguous rows
+            // together, letting max discard samples under an earlier stamp.
+            for(int y=b.y0;y<b.y1;++y) {
+                float dy=y-p.y;
+                Pixel* alphaRow=pixels.data()+y*side;
+                float* whiteRow=field.data()+y*side;
+                for(int x=b.x0;x<b.x1;++x) {
+                    float dx=x-p.x;
+                    float distance=std::sqrt(dx*dx+dy*dy);
+                    float d=radius-distance;
+                    float white=opacity*ease(.5f+d*inv);
+                    float alpha=white+(opacity-white)*.6f*eyeShadow(d,-dy/std::max(.01f,distance),scale);
+                    alphaRow[x]=std::max(alphaRow[x],Pixel(int(255*alpha+.5f)));
+                    whiteRow[x]=std::max(whiteRow[x],white);
+                }
+            }
+        }
+        return s.eyeTrail*.85f*ease(length/(18*scale));
     }
 
     float sweep(const Shape& s,float length,float stroke,Bounds& box,bool solid,int tx,int ty) {
         int steps=int(curve.size())-1;
+        if(!solid && s.eyeTrail) return eyeSweep(s,length,box,tx,ty);
         if(!solid) {
             for(int i=1;i<=steps;++i)
                 fringe(s,curve[i]-Point{float(tx),float(ty)},1-ease(float(i)/steps),box);
             return .82f*ease(length/(5*s.scale));
         }
-        Section root=shoulder(s,stroke);
-        for(int i=1;i<=steps;++i) {
+        // A disc is its own cross section. Sweep the exact arc straight
+        // from the centre without a polygonal join or a resampled outline.
+        Section root{{},s.extent.x*.5f-stroke};
+        if(s.discMix<1) {
+            Section fitted=shoulder(s,stroke);
+            root={fitted.shift*(1-s.discMix),mix(fitted.radius,root.radius,s.discMix)};
+            prepareInk(s);
+        }
+        for(int i=1;;) {
             float d=length*(float(i)/steps);
             stamp(s,root,curve[i],d,length,stroke,box);
+            if(i==steps) break;
+            // Adjacent full circular sections overlap almost completely.
+            // Keep native spacing at the join, on thin shapes and at the cap.
+            bool wide=length>=44*s.scale && d>14*s.scale && root.radius>=7 && i<.72f*steps;
+            i=std::min(steps,i+(wide ? 2 : 1));
         }
-        join(s,root,stroke,length,box);
+        if(s.discMix<1) join(s,root,stroke,length,box);
         return ease(length/(6*s.scale));
     }
     Bounds tile(const Shape& s,float length,bool solid,int tx,int ty) {
@@ -700,17 +1302,41 @@ class Renderer {
         }
         Bounds box;
         if(tx==0 && ty==0) box.include(origin+s.x,origin+s.y,origin+s.x+s.w,origin+s.y+s.h);
+        if(length==0) {
+            // No trail: copy the premultiplied face without compositing.
+            for(int y=box.y0;box.width() && y<box.y1;++y) {
+                const Cell* row=&s.grid[(y-origin-s.y)*s.w+box.x0-origin-s.x];
+                for(int x=box.x0;x<box.x1;++x)
+                    pixels[y*side+x]=row[x-box.x0].pixel;
+            }
+            previous=box;
+            return box;
+        }
+        touched.fill({side,0});
+        touch(box);
         float stroke=1.82f*s.scale;
-        float strength=length>0 ? sweep(s,length,stroke,box,solid,tx,ty) : 0;
-        for(int y=box.y0;y<box.y1;++y) for(int x=box.x0;x<box.x1;++x) {
+        float strength=s.trailOpacity*sweep(s,length,stroke,box,solid,tx,ty);
+        for(int y=box.y0;y<box.y1;++y) for(int x=touched[y].begin;x<touched[y].end;++x) {
             int i=y*side+x;
             const Cell& c=s.at(x-origin+tx,y-origin+ty);
             float d=field[i];
-            if(!solid) {
+            if(d<=-1000 && !c.pixel) continue;
+            if(!solid && s.eyeTrail) {
+                float weight=(255-(c.pixel>>24))*strength;
+                Pixel alpha=Pixel(pixels[i]*(weight/255)+.5f);
+                Pixel white=std::min(alpha,Pixel(unit(d)*weight+.5f));
+                pixels[i]=c.pixel+(alpha<<24)+white*0x010101u;
+            } else if(!solid) {
                 // Premultiplied source-over with the untouched cursor on top.
                 Pixel white=Pixel((255-(c.pixel>>24))*strength*unit(d)+.5f);
                 pixels[i]=c.pixel+white*0x01010101u;
-            } else if(d < -stroke-.5f || (c.ink>=d && c.outer>=d+stroke)) {
+            } else if(d < -stroke-.5f) {
+                pixels[i]=c.pixel;
+            } else if(s.preserveFace) {
+                // Composite the solid trail behind the premultiplied glyph.
+                Pixel tail=paint(s.color,d,d+stroke);
+                pixels[i]=c.pixel+blend(0,tail,strength*(255-(c.pixel>>24))/255.f);
+            } else if(c.ink>=d && c.outer>=d+stroke) {
                 pixels[i]=c.pixel;
             } else {
                 float fill=std::max(c.ink,d);
@@ -745,6 +1371,39 @@ public:
             Bounds box=tile(s,length,solid,i*side,j*side);
             if(box.width() && box.height()) upload(box,i*side,j*side);
         }
+    }
+
+    template<class Upload>
+    void renderTrails(const Shape& s,const Trails& t,Upload upload) {
+        if(t.whiteMix>=1) return render(s,t.white,false,upload);
+        if(t.whiteMix<=0 || !t.active()) return render(s,t.solid,true,upload);
+
+        // Save just the solid footprint. The white sweep may span several
+        // tiles; composite each once, including any longer solid-only tip.
+        Bounds saved=draw(s,t.solid,true);
+        solidTile.resize(saved.width()*saved.height());
+        for(int y=saved.y0;y<saved.y1;++y)
+            std::copy_n(&pixels[y*side+saved.x0],saved.width(),
+                        &solidTile[(y-saved.y0)*saved.width()]);
+        // Blend pairs of premultiplied channels together. The weights
+        // sum to 256, so channel sums including rounding fit in 16 bits.
+        unsigned w=std::lround(t.whiteMix*256);
+        auto pair=[w](Pixel a,Pixel b) {
+            return ((a&0xff00ff)*(256-w)+(b&0xff00ff)*w+0x800080)&0xff00ff00;
+        };
+        render(s,t.white,false,[&](Bounds box,int tx,int ty) {
+            bool centre=tx==0 && ty==0;
+            if(centre) box.include(saved.x0,saved.y0,saved.x1,saved.y1);
+            for(int y=box.y0;y<box.y1;++y) for(int x=box.x0;x<box.x1;++x) {
+                Pixel a=0;
+                if(centre && x>=saved.x0 && x<saved.x1 && y>=saved.y0 && y<saved.y1)
+                    a=solidTile[(y-saved.y0)*saved.width()+x-saved.x0];
+                Pixel& b=pixels[y*side+x];
+                if(a!=b) b=(pair(a,b)>>8)|pair(a>>8,b>>8);
+            }
+            previous=box;
+            upload(box,tx,ty);
+        });
     }
 
     Bounds draw(const Shape& s,const std::vector<Point>& points,bool solid=true) {

@@ -4,10 +4,12 @@ cd "$(dirname "$0")"
 temp=$(mktemp -d ./.build.XXXXXXXX)
 trap 'rm -f "$temp/test" "$temp/overlay"; rmdir "$temp"' EXIT
 compile() {
-    "${CXX:-c++}" -std=c++17 -O3 -Wall -Wextra -Wpedantic "$@"
+    # Vectorize independent pixel operations without fast-math reassociation.
+    "${CXX:-c++}" -std=c++17 -O3 -march=native -ffp-contract=off \
+        -fno-math-errno -fno-trapping-math -Wall -Wextra -Wpedantic "$@"
 }
 compile test.cpp -o "$temp/test" -lXcursor
 "$temp/test"
-compile overlay.cpp -o "$temp/overlay" -lX11 -lXext -lXfixes -lXi
+compile overlay.cpp -o "$temp/overlay" -lX11 -lXext -lXfixes -lXi -lXcursor $(pkg-config --cflags --libs gio-2.0)
 mv "$temp/overlay" overlay
 ./launcher
